@@ -58,6 +58,7 @@ jobs:
         include:
           - os: macos-latest
           - os: windows-latest
+          - os: windows-11-arm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -65,6 +66,39 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Ensure Clang for Windows ARM64
+        if: matrix.os == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $vswhere = Get-Command vswhere -ErrorAction SilentlyContinue
+          $vswherePath = if ($vswhere) {
+            $vswhere.Source
+          } else {
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          }
+          $installationPath = if (Test-Path $vswherePath) {
+            & $vswherePath -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+          } else {
+            $null
+          }
+          $clangPath = $null
+          if (-not [string]::IsNullOrWhiteSpace($installationPath)) {
+            $candidatePaths = @(
+              (Join-Path $installationPath "VC\Tools\Llvm\ARM64\bin"),
+              (Join-Path $installationPath "VC\Tools\Llvm\x64\bin")
+            )
+            $clangPath = $candidatePaths | Where-Object { Test-Path (Join-Path $_ "clang.exe") } | Select-Object -First 1
+          }
+
+          if ($clangPath) {
+            $clangPath | Out-File -FilePath $env:GITHUB_PATH -Append
+            $env:PATH = "$clangPath;$env:PATH"
+          } elseif (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            throw "Clang for aarch64-pc-windows-msvc was not found"
+          }
+
+          clang --version
 
       - uses: swatinem/rust-cache@v2
         with:

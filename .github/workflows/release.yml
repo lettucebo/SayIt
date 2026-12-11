@@ -13,12 +13,16 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  # 先建立唯一的 draft release，再讓三個平台的 build job 上傳到它。
+  # 先建立唯一的 draft release，再讓四個平台的 build job 上傳到它。
   #
-  # 先前三個 build job 各自呼叫 tauri-action 且都帶 releaseDraft: true、
+  # 先前各 build job 各自呼叫 tauri-action 且都帶 releaseDraft: true、
   # 沒有指定 releaseId；tauri-action 的行為是「找同 tag 的 draft，找不到就建一個」，
-  # 三個 job 幾乎同時啟動時都看不到彼此，於是**建出多個同 tag 的 release**。
+  # 多個 job 幾乎同時啟動時都看不到彼此，於是**建出多個同 tag 的 release**。
   # 資產與 latest.json 因此被拆散到不同 release，publish-release 只發佈其中一個，
   # 另一個連同 ARM 的 updater 檔案永遠留在 draft ——
   # Apple Silicon 使用者收不到自動更新（v0.15.2 實際發生過）。
@@ -43,7 +47,10 @@ jobs:
             RAW_TAG="${GITHUB_REF_NAME}"
           fi
 
-          RAW_TAG="${RAW_TAG#refs/tags/}"
+          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag must be a bare semantic version tag such as v1.2.5" >&2
+            exit 1
+          fi
           RELEASE_VERSION="${RAW_TAG#v}"
 
           echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
@@ -91,6 +98,11 @@ jobs:
 
           ID="$(find_id)"
           if [ -n "$ID" ]; then
+            DRAFT="$(gh api "repos/$GITHUB_REPOSITORY/releases/$ID" --jq '.draft')"
+            if [ "$DRAFT" != "true" ]; then
+              echo "::error::Refusing to reuse published release $ID for $RELEASE_TAG" >&2
+              exit 1
+            fi
             echo "Reusing existing release $ID for $RELEASE_TAG"
           else
             gh release create "$RELEASE_TAG" \
@@ -133,6 +145,14 @@ jobs:
             rust_target: ""
             stable_name: SayIt-windows-x64.exe
             dmg_glob: ""
+            target_dir: src-tauri\target\release
+            upload_sourcemaps: "false"
+          - platform: windows-11-arm
+            args: --target aarch64-pc-windows-msvc --bundles nsis
+            rust_target: aarch64-pc-windows-msvc
+            stable_name: SayIt-windows-arm64.exe
+            dmg_glob: ""
+            target_dir: src-tauri\target\aarch64-pc-windows-msvc\release
             upload_sourcemaps: "false"
 
     runs-on: ${{ matrix.platform }}
@@ -151,7 +171,10 @@ jobs:
             RAW_TAG="${GITHUB_REF_NAME}"
           fi
 
-          RAW_TAG="${RAW_TAG#refs/tags/}"
+          if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag must be a bare semantic version tag such as v1.2.5" >&2
+            exit 1
+          fi
           RELEASE_VERSION="${RAW_TAG#v}"
 
           echo "RELEASE_TAG=$RAW_TAG" >> "$GITHUB_ENV"
@@ -179,6 +202,39 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
 
+      - name: Ensure Clang for Windows ARM64
+        if: matrix.platform == 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $vswhere = Get-Command vswhere -ErrorAction SilentlyContinue
+          $vswherePath = if ($vswhere) {
+            $vswhere.Source
+          } else {
+            "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          }
+          $installationPath = if (Test-Path $vswherePath) {
+            & $vswherePath -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+          } else {
+            $null
+          }
+          $clangPath = $null
+          if (-not [string]::IsNullOrWhiteSpace($installationPath)) {
+            $candidatePaths = @(
+              (Join-Path $installationPath "VC\Tools\Llvm\ARM64\bin"),
+              (Join-Path $installationPath "VC\Tools\Llvm\x64\bin")
+            )
+            $clangPath = $candidatePaths | Where-Object { Test-Path (Join-Path $_ "clang.exe") } | Select-Object -First 1
+          }
+
+          if ($clangPath) {
+            $clangPath | Out-File -FilePath $env:GITHUB_PATH -Append
+            $env:PATH = "$clangPath;$env:PATH"
+          } elseif (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            throw "Clang for aarch64-pc-windows-msvc was not found"
+          }
+
+          clang --version
+
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
@@ -186,6 +242,19 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Assert release is still draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID="${{ needs.create-release.outputs.release_id }}"
+          DRAFT="$(gh api "repos/$GITHUB_REPOSITORY/releases/$ID" --jq '.draft')"
+          if [ "$DRAFT" != "true" ]; then
+            echo "::error::Release $ID is no longer a draft; refusing to build or upload replacement assets" >&2
+            exit 1
+          fi
 
       - name: Build and release
         uses: tauri-apps/tauri-action@v0
@@ -201,7 +270,7 @@ jobs:
           VITE_SENTRY_RELEASE: ${{ env.VITE_SENTRY_RELEASE }}
           VITE_SENTRY_SOURCEMAPS_ENABLED: ${{ matrix.upload_sourcemaps }}
         with:
-          # 指定既有 release，三個平台才會上傳到同一個（也才會正確合併 latest.json）。
+          # 指定既有 release，四個平台才會上傳到同一個（也才會正確合併 latest.json）。
           # 不可改回 tagName + releaseDraft——那會讓每個 job 各自建 release。
           releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
@@ -233,6 +302,19 @@ jobs:
           # Phase 8: mark a production deploy for this release (non-fatal).
           npx @sentry/cli releases deploys "$SENTRY_RELEASE" new -e production || true
 
+      - name: Assert release is still draft before stable uploads
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ID="${{ needs.create-release.outputs.release_id }}"
+          DRAFT="$(gh api "repos/$GITHUB_REPOSITORY/releases/$ID" --jq '.draft')"
+          if [ "$DRAFT" != "true" ]; then
+            echo "::error::Release $ID is no longer a draft; refusing stable-name uploads" >&2
+            exit 1
+          fi
+
       - name: Upload stable-name asset (macOS)
         if: runner.os == 'macOS'
         env:
@@ -250,7 +332,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          $exe = Get-ChildItem -Path "src-tauri\target" -Recurse -Filter "*-setup.exe" | Select-Object -First 1
+          $installers = @(Get-ChildItem -Path "${{ matrix.target_dir }}\bundle\nsis" -File -Filter "*-setup.exe")
+          if ($installers.Count -ne 1) {
+            throw "Expected one NSIS installer in ${{ matrix.target_dir }}, found $($installers.Count)"
+          }
+          $exe = $installers[0]
           Copy-Item $exe.FullName "${{ matrix.stable_name }}"
           gh release upload "$env:RELEASE_TAG" "${{ matrix.stable_name }}" --clobber
           $hash = (Get-FileHash "${{ matrix.stable_name }}" -Algorithm SHA256).Hash.ToLower()
@@ -268,7 +354,7 @@ jobs:
           set -euo pipefail
           ID="${{ needs.create-release.outputs.release_id }}"
 
-          # updater manifest 必須涵蓋全部三個平台。缺 darwin-aarch64 時
+          # updater manifest 必須涵蓋全部四個平台。缺 darwin-aarch64 時
           # Apple Silicon 使用者會靜默收不到更新，且不會有任何錯誤訊息。
           PLATFORMS=$(gh api "repos/$GITHUB_REPOSITORY/releases/$ID/assets" \
             --jq '.[] | select(.name=="latest.json") | .id' \
@@ -279,7 +365,7 @@ jobs:
           echo "latest.json platforms:"
           echo "$PLATFORMS"
 
-          for want in darwin-aarch64 darwin-x86_64 windows-x86_64; do
+          for want in darwin-aarch64 darwin-x86_64 windows-x86_64 windows-aarch64; do
             if ! echo "$PLATFORMS" | grep -qx "$want"; then
               echo "::error::latest.json is missing platform '$want'" >&2
               exit 1
@@ -288,7 +374,7 @@ jobs:
 
           # 官網固定下載連結所指向的檔案
           NAMES=$(gh api "repos/$GITHUB_REPOSITORY/releases/$ID/assets" --jq '.[].name')
-          for want in SayIt-mac-arm64.dmg SayIt-mac-x64.dmg SayIt-windows-x64.exe; do
+          for want in SayIt-mac-arm64.dmg SayIt-mac-x64.dmg SayIt-windows-x64.exe SayIt-windows-arm64.exe; do
             if ! echo "$NAMES" | grep -qx "$want"; then
               echo "::error::release is missing asset '$want'" >&2
               exit 1

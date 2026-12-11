@@ -68,4 +68,4 @@ gh run watch <vX.Y.Z 對應的 databaseId> --repo lettucebo/SayIt --exit-status
 gh api repos/lettucebo/SayIt/releases/tags/vX.Y.Z --jq '{tag_name,draft,html_url}'
 ```
 
-只有 run 成功、tag 正確且 `draft=false` 才回報已發布；`release.yml` 會在公開前檢查三平台 updater 與固定名稱下載檔，不需在 skill 重做逐項比對。若 run 失敗，先查看失敗 job 的 log 再處理；可重試的暫時性失敗用 `gh run rerun <id> --repo lettucebo/SayIt --failed`，若是 tag 內的程式碼問題則改發下一版，**不移動已公開的 tag**。未發布成功就明確回報狀態與失敗處，不宣稱完成。
+只有 run 成功、tag 正確且 `draft=false` 才回報已發布；`release.yml` 會在公開前檢查四平台 updater 與固定名稱下載檔（包含 `windows-aarch64` 與 `SayIt-windows-arm64.exe`），不需在 skill 重做逐項比對。若 run 失敗，先查看失敗 job 的 log 再處理；可重試的暫時性失敗用 `gh run rerun <id> --repo lettucebo/SayIt --failed`，但若 release 已公開則 draft-only guard 會拒絕重跑 build；若是 tag 內的程式碼問題則改發下一版，**不移動已公開的 tag**。未發布成功就明確回報狀態與失敗處，不宣稱完成。

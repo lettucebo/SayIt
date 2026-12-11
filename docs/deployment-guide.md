@@ -16,11 +16,11 @@ push/PR to main           push tag v*
  ┌──────────┐         ┌─────────────────────────────────┐
  │  ci.yml  │         │       release.yml               │
  │  ──────  │         │  ────────────────────────────   │
- │ vue-tsc  │         │  Job: build (matrix · 3)        │
+ │ vue-tsc  │         │  Job: build (matrix · 4)        │
  │ vitest   │         │   ├── macOS aarch64-apple-darwin│
  │ cargo    │         │   ├── macOS x86_64-apple-darwin │
- │  check   │         │   └── Windows x64               │
- │ (mac+win)│         │                                 │
+ │  check   │         │   ├── Windows x64               │
+ │ (mac+win)│         │   └── Windows ARM64             │
  └──────────┘         │  + tauri-action                 │
                       │   - Apple Code Sign             │
                       │   - Notarization                │
@@ -56,6 +56,7 @@ push/PR to main           push tag v*
 matrix:
   - macos-latest
   - windows-latest
+  - windows-11-arm
 
 steps:
   1. checkout
@@ -90,13 +91,14 @@ on:
       tag: { description: 'Tag to build (e.g. v0.2.0)', required: true }
 ```
 
-### 3.2 Build matrix（3 個平台）
+### 3.2 Build matrix（4 個平台）
 
-| Platform        | Args                              | Stable Name                  | Sourcemaps |
-| --------------- | --------------------------------- | ---------------------------- | ---------- |
-| macos-latest    | `--target aarch64-apple-darwin`   | `SayIt-mac-arm64.dmg`        | **true**（唯一上傳） |
-| macos-latest    | `--target x86_64-apple-darwin`    | `SayIt-mac-x64.dmg`          | false      |
-| windows-latest  | （空）                             | `SayIt-windows-x64.exe`      | false      |
+| Platform        | Args                                               | Stable Name                    | Sourcemaps |
+| --------------- | -------------------------------------------------- | ------------------------------ | ---------- |
+| macos-latest    | `--target aarch64-apple-darwin`                    | `SayIt-mac-arm64.dmg`          | **true**（唯一上傳） |
+| macos-latest    | `--target x86_64-apple-darwin`                     | `SayIt-mac-x64.dmg`            | false      |
+| windows-latest  | （空）                                             | `SayIt-windows-x64.exe`        | false      |
+| windows-11-arm  | `--target aarch64-pc-windows-msvc --bundles nsis`  | `SayIt-windows-arm64.exe`      | false      |
 
 ### 3.3 Release metadata 解析
 
@@ -229,7 +231,7 @@ gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
 ### 4.3 自動建構（GitHub Actions）
 
 tag push 後自動觸發 `release.yml`：
-- 三個 build job 平行跑（mac arm64 / mac x64 / windows）
+- 四個 build job 平行跑（mac arm64 / mac x64 / Windows x64 / Windows ARM64）
 - 完成後 `publish-release` job 把 Draft Release 改為 Published
 
 時間：~ 15-25 分鐘（含 Apple notarize 等待）
@@ -242,6 +244,7 @@ tag push 後自動觸發 `release.yml`：
    - SayIt-mac-arm64.dmg（穩定檔名）
    - SayIt-mac-x64.dmg
    - SayIt-windows-x64.exe
+   - SayIt-windows-arm64.exe（首個包含 ARM64 build 的 release 起）
    - 自動命名版（SayIt_0.9.5_*.dmg / .exe）
    - latest.json（updater）
    - 對應的 .sig 檔（updater 簽名）
@@ -336,6 +339,9 @@ macOS Intel:
 Windows:
   https://github.com/lettucebo/SayIt/releases/latest/download/SayIt-windows-x64.exe
 
+Windows ARM64（首個包含 ARM64 build 的 release 起）:
+  https://github.com/lettucebo/SayIt/releases/latest/download/SayIt-windows-arm64.exe
+
 Updater latest.json:
   https://github.com/lettucebo/SayIt/releases/latest/download/latest.json
 ```
@@ -367,7 +373,7 @@ git push --delete origin v0.9.5
 □ CI 全綠（main 分支）
 □ GitHub Secrets 13 個齊全
 □ ./scripts/release.sh 執行成功
-□ release.yml 三個 build job 全跑完
+□ release.yml 四個 build job 全跑完（含 `windows-11-arm`）
 □ publish-release job 完成（Draft → Published）
 □ 下載 .dmg / .exe 實機測試
 □ Sentry sourcemap 已上傳（mac arm64）
