@@ -4,16 +4,24 @@ import vue from "@vitejs/plugin-vue";
 import tailwindcss from "@tailwindcss/vite";
 import { visualizer } from "rollup-plugin-visualizer";
 import { version } from "./package.json";
+import { formatBuildArchitecture } from "./scripts/buildArchitecture";
 
 const host = process.env.TAURI_DEV_HOST;
 const shouldGenerateSentrySourcemaps =
   process.env.VITE_SENTRY_SOURCEMAPS_ENABLED === "true";
 // Bundle analysis is opt-in via `ANALYZE=true pnpm build` (see docs/development-guide.md perf section).
 const shouldAnalyzeBundle = process.env.ANALYZE === "true";
+const architectureLabel = formatBuildArchitecture(
+  process.env.TAURI_ENV_ARCH,
+  process.arch,
+);
 
 export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(version),
+    __APP_VERSION_LABEL__: JSON.stringify(
+      `${version} (${architectureLabel})`,
+    ),
   },
   plugins: [
     vue(),
