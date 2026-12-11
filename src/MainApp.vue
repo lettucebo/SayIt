@@ -49,8 +49,8 @@ import {
   SidebarProvider,
 } from "@/components/ui/sidebar";
 
-declare const __APP_VERSION__: string;
-const appVersion = __APP_VERSION__;
+declare const __APP_VERSION_LABEL__: string;
+const appVersionLabel = __APP_VERSION_LABEL__;
 const { t } = useI18n();
 
 const navItems = computed(() => [
@@ -366,7 +366,10 @@ onUnmounted(() => {
       </SidebarContent>
       <SidebarFooter class="border-t border-sidebar-border px-4 py-2">
         <div class="flex items-center justify-between">
-          <span class="text-xs text-muted-foreground">v{{ appVersion }}</span>
+          <span
+            data-testid="app-version"
+            class="text-xs text-muted-foreground"
+          >v{{ appVersionLabel }}</span>
           <!-- ready-to-install 時不顯示檢查按鈕，改顯示安裝提示 -->
           <Button
             v-if="updateState !== 'ready-to-install'"
