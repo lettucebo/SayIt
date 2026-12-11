@@ -252,10 +252,11 @@ CI（`.github/workflows/ci.yml`）：Ubuntu 跑 `vue-tsc --noEmit` → `eslint s
        │                       │
        ▼                       ▼
  ┌──────────┐        ┌─────────────────┐
- │  ci.yml  │        │  release.yml    │  3 matrix:
+ │  ci.yml  │        │  release.yml    │  4 matrix:
  │ vue-tsc  │        │  macOS ARM /    │  unsigned macOS (fork, no Apple cert)
  │ eslint   │        │  macOS Intel /  │  + Updater .sig (fork key) + Sentry
- │ vitest   │        │  Windows x64    │  → Draft → publish-release (arm)
+ │ vitest   │        │  Windows x64 /  │  + latest.json: windows-x86_64
+ │          │        │  Windows ARM64  │  → Draft → publish-release (arm)
  └──────────┘        └─────────────────┘
 ```
 
@@ -263,8 +264,8 @@ CI（`.github/workflows/ci.yml`）：Ubuntu 跑 `vue-tsc --noEmit` → `eslint s
 
 - Windows 使用 `.\scripts\release.ps1 X.Y.Z`；macOS/Linux 使用 `./scripts/release.sh X.Y.Z`。版本號須在 `git tag` / `package.json` / `src-tauri/tauri.conf.json` / `src-tauri/Cargo.toml` 四處一致。
 - 正式版 Sentry release 一律由 `.github/workflows/release.yml` 產生（格式固定 `sayit@<version>`），前端與 Rust 不可各自手動指定不同名稱，不得繞過 workflow 手動上傳 sourcemap/telemetry。
-- 本機 Windows 安裝檔：`pnpm tauri build --bundles nsis --config <json 將 bundle.createUpdaterArtifacts 設 false>`；輸出 `target\release\bundle\nsis\SayIt_<ver>_x64-setup.exe`（缺正式簽署私鑰時用此繞過）。
-- 固定下載連結（官網）：`SayIt-mac-arm64.dmg` / `SayIt-mac-x64.dmg` / `SayIt-windows-x64.exe`（GitHub releases/latest/download）。
+- 本機 Windows 安裝檔：x64 用 `pnpm tauri build --bundles nsis --config <json 將 bundle.createUpdaterArtifacts 設 false>`；ARM64 用 `pnpm tauri build --target aarch64-pc-windows-msvc --bundles nsis --config <json 將 bundle.createUpdaterArtifacts 設 false>`。ARM64 另需 Visual Studio `VC.Tools.ARM64`、Windows 11 SDK 與 `VC.Llvm.Clang`，因 `ring` 的 ARM64 assembly 需 Clang。
+- 固定下載連結（官網）：`SayIt-mac-arm64.dmg` / `SayIt-mac-x64.dmg` / `SayIt-windows-x64.exe`；`SayIt-windows-arm64.exe` 自第一個包含 Windows ARM64 build 的正式 release 起公開（GitHub releases/latest/download）。
 
 **GitHub Secrets / Variables（fork 自走 release）：** Secrets — `TAURI_SIGNING_PRIVATE_KEY`(+`_PASSWORD`)、`SENTRY_AUTH_TOKEN`。Variables — `SENTRY_DSN`、`VITE_SENTRY_DSN`、`SENTRY_ORG`、`SENTRY_PROJECT`。macOS 未簽名故**不需 `APPLE_*`**；`GITHUB_TOKEN` 內建免設定。
 
