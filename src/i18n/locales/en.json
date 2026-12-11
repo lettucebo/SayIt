@@ -760,7 +760,9 @@
     },
     "upgradeNotice": {
       "title": "SayIt Update Summary",
-      "item1": "Custom Prompt script settings: live cleanup, resends and history cleanup now send AI the Traditional or Simplified Chinese requirement from your text output language setting, overriding conflicting script instructions in the Prompt. Your saved Prompt stays unchanged, and AI is instructed to preserve English and technical names. No forced local conversion was added.",
+      "item1": "Settings is now organized into five categories. In AI & text, speech transcription and text enhancement can choose services and models independently; credentials and sign-in live in Service connections instead of being entered repeatedly.",
+      "item2": "Connection settings clearly separate saved values from unsaved drafts. Before loading deployments or running workflow tests, save or discard changes; advanced Azure settings stay collapsed by default to prevent accidental edits.",
+      "item3": "General & recording can refresh audio input devices and show a live volume preview. The preview stops when you leave the category, while your device selection and recording settings are preserved.",
       "dismiss": "Got it"
     }
   },
