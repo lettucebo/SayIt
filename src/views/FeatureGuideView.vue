@@ -17,8 +17,8 @@ import ExternalLink from "@/components/ExternalLink.vue";
 import { useI18n } from "vue-i18n";
 import { computed, markRaw } from "vue";
 
-declare const __APP_VERSION_LABEL__: string;
-const appVersionLabel = __APP_VERSION_LABEL__;
+declare const __APP_VERSION__: string;
+const appVersion = __APP_VERSION__;
 const releasesUrl = "https://github.com/lettucebo/SayIt/releases";
 
 const { t, tm } = useI18n();
@@ -59,7 +59,7 @@ const featureList = [
       <CardHeader class="border-b border-border py-3">
         <CardTitle class="text-base flex items-center gap-2">
           <Rocket class="size-4 text-muted-foreground" aria-hidden="true" />
-          {{ t("featureGuide.whatsNew.title", { version: appVersionLabel }) }}
+          {{ t("featureGuide.whatsNew.title", { version: appVersion }) }}
         </CardTitle>
       </CardHeader>
       <CardContent class="pt-3 pb-4">

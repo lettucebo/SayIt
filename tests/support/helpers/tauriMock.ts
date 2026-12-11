@@ -10,6 +10,7 @@ export interface TauriMockOptions {
   /** 預先寫入 tauri-plugin-store 的鍵值，對應 `useSettingsStore` 讀取的欄位。 */
   storeValues?: Record<string, unknown>;
   storeGetError?: string;
+  buildArch?: string;
   httpResponses?: Array<{
     status?: number;
     statusText?: string;
@@ -43,6 +44,7 @@ export async function installTauriMock(
     (init: {
       storeValues: Record<string, unknown>;
       storeGetError?: string;
+      buildArch: string;
       schemaVersion: number;
       tableList: string[];
       httpResponses: Array<{
@@ -246,6 +248,7 @@ export async function installTauriMock(
         }
         if (cmd === "plugin:autostart|is_enabled") return false;
         if (cmd === "get_os_theme") return "light";
+        if (cmd === "get_build_arch") return init.buildArch;
         if (cmd === "list_audio_input_devices") return [];
         if (cmd === "get_default_input_device_name") return "Mock microphone";
         if (cmd === "get_azure_entra_token") {
@@ -314,6 +317,15 @@ export async function installTauriMock(
     {
       storeValues: options.storeValues ?? {},
       storeGetError: options.storeGetError,
+      buildArch:
+        options.buildArch ??
+        (process.arch === "arm64"
+          ? "aarch64"
+          : process.arch === "x64"
+            ? "x86_64"
+            : process.arch === "ia32"
+              ? "i686"
+              : process.arch),
       schemaVersion: MOCKED_SCHEMA_VERSION,
       tableList: [...MOCKED_TABLE_SET],
       httpResponses: options.httpResponses ?? [],
