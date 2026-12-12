@@ -614,6 +614,75 @@
     "noAiSuggestionsEnabled": "Smart Dictionary Learning is on. New terms are learned automatically when you correct a transcription",
     "importHint": "Migrating from another tool (e.g. Typeless)? Import your wordlist (.txt/.csv/.json) from Settings → Backup & Restore."
   },
+  "permissionHealth": {
+    "title": "Permission & readiness",
+    "description": "Check the OS permissions and service settings required for voice input and correction learning.",
+    "sidebarAlert": "{count} setup items need attention",
+    "optional": "Optional feature",
+    "columns": {
+      "item": "Item",
+      "status": "Status",
+      "action": "Action"
+    },
+    "states": {
+      "granted": "Allowed",
+      "denied": "Blocked",
+      "notDetermined": "Not decided",
+      "restricted": "Restricted",
+      "unknown": "Unknown",
+      "notApplicable": "Not required",
+      "ready": "Ready",
+      "missing": "Not ready",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "monitorsMissing": "Input monitors not started"
+    },
+    "rows": {
+      "accessibility": {
+        "title": "Accessibility",
+        "description": "Allows global hotkeys and safe recording cancellation."
+      },
+      "inputMonitoring": {
+        "title": "Input Monitoring",
+        "description": "Allows SayIt to monitor the configured trigger key."
+      },
+      "microphone": {
+        "title": "Microphone",
+        "description": "Allows SayIt to capture your voice for transcription."
+      },
+      "monitors": {
+        "title": "Input monitors",
+        "description": "Starts the global hotkey and keyboard correction monitors."
+      },
+      "transcriptionKey": {
+        "title": "Transcription connection",
+        "description": "Groq, Azure, Gemini, and Microsoft MAI are supported."
+      },
+      "dictionary": {
+        "title": "Smart dictionary",
+        "description": "Optionally learns terms from corrections you make."
+      },
+      "apiKey": {
+        "title": "Enhancement connection",
+        "description": "Optional text cleanup with Groq, OpenAI, Anthropic, Gemini, or Azure."
+      }
+    },
+    "actions": {
+      "retry": "Retry",
+      "openSettings": "Open Settings",
+      "configure": "Configure"
+    },
+    "recoverySuccess": "Input monitors are ready.",
+    "recoveryFailed": "Input monitors are still unavailable. Retry after checking the system permissions.",
+    "recoveryFailedMac": "Input monitors are still unavailable. Reopen SayIt. If you just updated it, remove SayIt in System Settings and add it again.",
+    "microphoneDenied": "Microphone access is blocked. Allow SayIt in Privacy & Security settings and try again.",
+    "windowsMicrophone": "Windows blocked microphone access. Allow microphone access for desktop apps and SayIt, then try again.",
+    "dictionary": {
+      "accessibilityDenied": "Smart dictionary correction detection needs Accessibility permission.",
+      "inputMonitoringDenied": "Smart dictionary correction detection needs Input Monitoring permission.",
+      "monitorsNotReady": "Input monitors are still starting. Automatic recovery will retry in the background."
+    }
+  },
   "accessibility": {
     "title": "Accessibility Permission Required",
     "description": "SayIt needs Accessibility permission to listen for global hotkeys. Without it, the hotkey feature will not work.",

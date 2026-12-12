@@ -5,6 +5,7 @@ import { useSettingsStore } from "../stores/useSettingsStore";
 import { extractErrorMessage } from "../lib/errorUtils";
 import { useFeedbackMessage } from "../composables/useFeedbackMessage";
 import { useTableSort, type SortColumn } from "../composables/useTableSort";
+import { usePermissionHealth } from "../composables/usePermissionHealth";
 import { useI18n } from "vue-i18n";
 import {
   Plus,
@@ -15,6 +16,7 @@ import {
   ArrowUp,
   ArrowDown,
   ArrowUpDown,
+  TriangleAlert,
 } from "lucide-vue-next";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -44,6 +46,7 @@ const isAdding = ref(false);
 const removingTermIdSet = ref(new Set<string>());
 const addFeedback = useFeedbackMessage();
 const tableFeedback = useFeedbackMessage();
+const { status: permissionStatus } = usePermissionHealth();
 
 const isAddDisabled = computed(
   () => !newTermInput.value.trim() || isAdding.value,
@@ -181,6 +184,38 @@ onMounted(async () => {
 
 <template>
   <div class="p-6">
+    <div class="mb-4 space-y-2">
+      <div
+        v-if="permissionStatus?.accessibility === 'denied'"
+        role="alert"
+        data-testid="dictionary-permission-warning-accessibility"
+        class="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+      >
+        <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+        <span>{{ $t("permissionHealth.dictionary.accessibilityDenied") }}</span>
+      </div>
+      <div
+        v-if="permissionStatus?.inputMonitoring === 'denied'"
+        role="alert"
+        data-testid="dictionary-permission-warning-input-monitoring"
+        class="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive"
+      >
+        <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+        <span>{{ $t("permissionHealth.dictionary.inputMonitoringDenied") }}</span>
+      </div>
+      <div
+        v-if="
+          permissionStatus?.accessibility === 'granted' &&
+            !permissionStatus.monitorsReady
+        "
+        role="alert"
+        data-testid="dictionary-permission-warning-monitors"
+        class="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-warning"
+      >
+        <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" />
+        <span>{{ $t("permissionHealth.dictionary.monitorsNotReady") }}</span>
+      </div>
+    </div>
     <!-- Page header -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div class="flex items-center gap-2">

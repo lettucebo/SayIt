@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -141,7 +143,9 @@ pub struct HotkeyListenerState {
     /// Gates whether ESC is suppressed from the foreground app on Windows.
     voice_active: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
-    run_loop_ref: Arc<Mutex<Option<core_foundation::runloop::CFRunLoop>>>,
+    tap: crate::plugins::permission_health::lifecycle::Slot<
+        crate::plugins::permission_health::RunLoopStopper,
+    >,
 }
 
 impl Clone for HotkeyListenerState {
@@ -152,7 +156,7 @@ impl Clone for HotkeyListenerState {
             is_toggled_on: self.is_toggled_on.clone(),
             voice_active: self.voice_active.clone(),
             #[cfg(target_os = "macos")]
-            run_loop_ref: self.run_loop_ref.clone(),
+            tap: self.tap.clone(),
         }
     }
 }
@@ -180,8 +184,44 @@ impl HotkeyListenerState {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn tap_activity_snapshot(&self) -> (bool, bool) {
+        (
+            self.is_pressed.load(Ordering::SeqCst),
+            self.voice_active.load(Ordering::SeqCst),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prepare_tap_recovery(&self) {
+        self.reset_key_states();
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.recording.reset();
+            shared.toggle_long_press_fired = false;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tap_slot(
+        &self,
+    ) -> crate::plugins::permission_health::lifecycle::Slot<
+        crate::plugins::permission_health::RunLoopStopper,
+    > {
+        self.tap.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tap_ready(&self) -> bool {
+        self.tap.ready()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stop_tap(&self) {
+        self.tap.stop();
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn shutdown(&self) {
-        stop_existing_event_tap(&self.run_loop_ref);
+        self.tap.stop();
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -367,8 +407,7 @@ fn handle_key_event<R: Runtime>(
 use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
 #[cfg(target_os = "macos")]
 use core_graphics::event::{
-    CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
-    CGEventType,
+    CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
 };
 
 #[cfg(target_os = "macos")]
@@ -387,10 +426,7 @@ mod macos_keycodes {
 
 #[cfg(target_os = "macos")]
 fn check_accessibility_permission() -> bool {
-    extern "C" {
-        fn AXIsProcessTrusted() -> bool;
-    }
-    let trusted = unsafe { AXIsProcessTrusted() };
+    let trusted = crate::plugins::permission_health::is_accessibility_trusted();
     log::info!("[hotkey-listener] AXIsProcessTrusted = {trusted}");
     trusted
 }
@@ -660,217 +696,265 @@ fn handle_recording_event_macos<R: Runtime>(
 }
 
 #[cfg(target_os = "macos")]
-fn start_event_tap<R: Runtime>(app_handle: AppHandle<R>, state: HotkeyListenerState) {
-    let run_loop_ref = state.run_loop_ref.clone();
-    std::thread::spawn(move || {
-        log::info!("[hotkey-listener] Creating CGEventTap on thread...");
+pub(crate) fn start_event_tap<R: Runtime>(
+    app_handle: AppHandle<R>,
+    ticket: crate::plugins::permission_health::lifecycle::Ticket<
+        crate::plugins::permission_health::RunLoopStopper,
+    >,
+) -> Result<(), String> {
+    let state = app_handle.state::<HotkeyListenerState>().inner().clone();
+    std::thread::Builder::new()
+        .name("hotkey-listener".to_string())
+        .spawn(move || {
+            let _worker_exit = ticket.worker_guard();
+            log::info!("[hotkey-listener] Creating CGEventTap on thread...");
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let callback_cancelled = cancelled.clone();
+            let callback_ticket = ticket.clone();
 
-        let app_handle_error = app_handle.clone();
-
-        let tap_result = CGEventTap::new(
-            CGEventTapLocation::Session,
-            CGEventTapPlacement::HeadInsertEventTap,
-            CGEventTapOptions::ListenOnly,
-            vec![
-                CGEventType::FlagsChanged,
-                CGEventType::KeyDown,
-                CGEventType::KeyUp,
-            ],
-            move |_proxy, event_type, event| {
-                let keycode = event.get_integer_value_field(
-                    core_graphics::event::EventField::KEYBOARD_EVENT_KEYCODE,
-                ) as u16;
-
-                // Recording mode: delegate to recording handler, skip all trigger logic
-                {
-                    let is_recording = state
-                        .shared
-                        .lock()
-                        .map(|s| s.recording.is_active)
-                        .unwrap_or(false);
-                    if is_recording {
-                        handle_recording_event_macos(
-                            &app_handle,
-                            event_type,
-                            keycode,
-                            event.get_flags(),
-                            &state,
-                        );
-                        return None;
+            if ticket.start_cancelled() {
+                return;
+            }
+            let tap_result = crate::plugins::permission_health::RawEventTap::new(
+                CGEventTapLocation::Session,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::ListenOnly,
+                vec![
+                    CGEventType::FlagsChanged,
+                    CGEventType::KeyDown,
+                    CGEventType::KeyUp,
+                ],
+                move |_proxy, event_type, event| {
+                    if matches!(
+                        event_type,
+                        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+                    ) {
+                        callback_ticket.disabled();
+                        crate::plugins::permission_health::handle_hotkey_tap_lost(&app_handle);
+                        crate::plugins::permission_health::wake_watchdog();
+                        return;
                     }
-                }
+                    if callback_cancelled.load(Ordering::Acquire) || !callback_ticket.is_current() {
+                        return;
+                    }
 
-                // Single lock: read trigger config + update active modifiers + snapshot
-                let (trigger, mode, active_mods_snapshot) = {
-                    let mut shared = match state.shared.lock() {
-                        Ok(g) => g,
-                        Err(_) => return None,
+                    let keycode = crate::plugins::permission_health::raw_event_integer(
+                        event,
+                        core_graphics::event::EventField::KEYBOARD_EVENT_KEYCODE,
+                    ) as u16;
+
+                    // Recording mode: delegate to recording handler, skip all trigger logic
+                    {
+                        let is_recording = state
+                            .shared
+                            .lock()
+                            .map(|s| s.recording.is_active)
+                            .unwrap_or(false);
+                        if is_recording {
+                            handle_recording_event_macos(
+                                &app_handle,
+                                event_type,
+                                keycode,
+                                crate::plugins::permission_health::raw_event_flags(event),
+                                &state,
+                            );
+                            return;
+                        }
+                    }
+
+                    // Single lock: read trigger config + update active modifiers + snapshot
+                    let (trigger, mode, active_mods_snapshot) = {
+                        let mut shared = match state.shared.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+
+                        // Update active modifiers on FlagsChanged (for combo matching)
+                        if matches!(event_type, CGEventType::FlagsChanged) {
+                            let flags = crate::plugins::permission_health::raw_event_flags(event);
+                            shared.active_modifiers = extract_active_modifiers_macos(flags);
+                        }
+
+                        let mods = shared.active_modifiers.clone();
+                        (
+                            shared.trigger_key.clone(),
+                            shared.trigger_mode.clone(),
+                            mods,
+                        )
                     };
 
-                    // Update active modifiers on FlagsChanged (for combo matching)
-                    if matches!(event_type, CGEventType::FlagsChanged) {
-                        let flags = event.get_flags();
-                        shared.active_modifiers = extract_active_modifiers_macos(flags);
-                    }
+                    match event_type {
+                        CGEventType::FlagsChanged => {
+                            let flags = crate::plugins::permission_health::raw_event_flags(event);
 
-                    let mods = shared.active_modifiers.clone();
-                    (
-                        shared.trigger_key.clone(),
-                        shared.trigger_mode.clone(),
-                        mods,
-                    )
-                };
-
-                match event_type {
-                    CGEventType::FlagsChanged => {
-                        let flags = event.get_flags();
-
-                        // Combo trigger: check if required modifiers disappeared → release
-                        // Use active_mods_snapshot (already extracted in the single lock above)
-                        if let TriggerKey::Combo { ref modifiers, .. } = trigger {
-                            let all_held =
-                                modifiers.iter().all(|m| active_mods_snapshot.contains(m));
-                            let was_pressed = state.is_pressed.load(Ordering::SeqCst);
-                            if !all_held && was_pressed {
-                                // A required modifier was released → stop
-                                handle_key_event(&app_handle, false, &state, &mode);
+                            // Combo trigger: check if required modifiers disappeared → release
+                            // Use active_mods_snapshot (already extracted in the single lock above)
+                            if let TriggerKey::Combo { ref modifiers, .. } = trigger {
+                                let all_held =
+                                    modifiers.iter().all(|m| active_mods_snapshot.contains(m));
+                                let was_pressed = state.is_pressed.load(Ordering::SeqCst);
+                                if !all_held && was_pressed {
+                                    // A required modifier was released → stop
+                                    handle_key_event(&app_handle, false, &state, &mode);
+                                }
+                                return;
                             }
-                            return None;
-                        }
 
-                        // Single-key triggers (existing logic)
-                        if trigger == TriggerKey::Fn {
-                            if keycode == macos_keycodes::FN {
-                                let fn_flag = flags.contains(CGEventFlags::CGEventFlagSecondaryFn);
-                                handle_key_event(&app_handle, fn_flag, &state, &mode);
-                            }
-                        } else if let TriggerKey::Custom { keycode: custom_kc } = &trigger {
-                            if keycode == *custom_kc {
+                            // Single-key triggers (existing logic)
+                            if trigger == TriggerKey::Fn {
+                                if keycode == macos_keycodes::FN {
+                                    let fn_flag =
+                                        flags.contains(CGEventFlags::CGEventFlagSecondaryFn);
+                                    handle_key_event(&app_handle, fn_flag, &state, &mode);
+                                }
+                            } else if let TriggerKey::Custom { keycode: custom_kc } = &trigger {
+                                if keycode == *custom_kc {
+                                    if let Some(pressed) = is_modifier_pressed(flags, &trigger) {
+                                        handle_key_event(&app_handle, pressed, &state, &mode);
+                                    } else {
+                                        let was_pressed = state.is_pressed.load(Ordering::SeqCst);
+                                        handle_key_event(&app_handle, !was_pressed, &state, &mode);
+                                    }
+                                }
+                            } else if matches_trigger_key_macos(keycode, &trigger) {
                                 if let Some(pressed) = is_modifier_pressed(flags, &trigger) {
                                     handle_key_event(&app_handle, pressed, &state, &mode);
-                                } else {
-                                    let was_pressed = state.is_pressed.load(Ordering::SeqCst);
-                                    handle_key_event(&app_handle, !was_pressed, &state, &mode);
                                 }
                             }
-                        } else if matches_trigger_key_macos(keycode, &trigger) {
-                            if let Some(pressed) = is_modifier_pressed(flags, &trigger) {
-                                handle_key_event(&app_handle, pressed, &state, &mode);
-                            }
                         }
-                    }
-                    CGEventType::KeyDown => {
-                        // ESC key: always emit, also clears double-tap state
-                        if keycode == macos_keycodes::ESCAPE {
-                            if let Ok(mut shared) = state.shared.lock() {
-                                shared.double_tap.clear();
+                        CGEventType::KeyDown => {
+                            // ESC key: always emit, also clears double-tap state
+                            if keycode == macos_keycodes::ESCAPE {
+                                if let Ok(mut shared) = state.shared.lock() {
+                                    shared.double_tap.clear();
+                                }
+                                let _ = app_handle.emit("escape:pressed", ());
+                                return;
                             }
-                            let _ = app_handle.emit("escape:pressed", ());
-                            return None;
-                        }
 
-                        // Combo trigger: check primary key + modifiers (using snapshot from initial lock)
-                        if let TriggerKey::Combo {
-                            ref modifiers,
-                            keycode: combo_kc,
-                        } = trigger
-                        {
-                            if matches_combo_trigger(
-                                keycode,
-                                modifiers,
-                                combo_kc,
-                                &active_mods_snapshot,
-                            ) {
+                            // Combo trigger: check primary key + modifiers (using snapshot from initial lock)
+                            if let TriggerKey::Combo {
+                                ref modifiers,
+                                keycode: combo_kc,
+                            } = trigger
+                            {
+                                if matches_combo_trigger(
+                                    keycode,
+                                    modifiers,
+                                    combo_kc,
+                                    &active_mods_snapshot,
+                                ) {
+                                    handle_key_event(&app_handle, true, &state, &mode);
+                                }
+                                return;
+                            }
+
+                            // Single-key triggers
+                            if trigger == TriggerKey::Fn && keycode == macos_keycodes::FN {
                                 handle_key_event(&app_handle, true, &state, &mode);
+                            } else if let TriggerKey::Custom { keycode: custom_kc } = &trigger {
+                                if keycode == *custom_kc {
+                                    handle_key_event(&app_handle, true, &state, &mode);
+                                }
                             }
-                            return None;
                         }
+                        CGEventType::KeyUp => {
+                            // Combo trigger: primary key released → stop
+                            if let TriggerKey::Combo {
+                                keycode: combo_kc, ..
+                            } = &trigger
+                            {
+                                if keycode == *combo_kc {
+                                    handle_key_event(&app_handle, false, &state, &mode);
+                                }
+                                return;
+                            }
 
-                        // Single-key triggers
-                        if trigger == TriggerKey::Fn && keycode == macos_keycodes::FN {
-                            handle_key_event(&app_handle, true, &state, &mode);
-                        } else if let TriggerKey::Custom { keycode: custom_kc } = &trigger {
-                            if keycode == *custom_kc {
-                                handle_key_event(&app_handle, true, &state, &mode);
-                            }
-                        }
-                    }
-                    CGEventType::KeyUp => {
-                        // Combo trigger: primary key released → stop
-                        if let TriggerKey::Combo {
-                            keycode: combo_kc, ..
-                        } = &trigger
-                        {
-                            if keycode == *combo_kc {
+                            // Single-key triggers
+                            if trigger == TriggerKey::Fn && keycode == macos_keycodes::FN {
                                 handle_key_event(&app_handle, false, &state, &mode);
+                            } else if let TriggerKey::Custom { keycode: custom_kc } = &trigger {
+                                if keycode == *custom_kc {
+                                    handle_key_event(&app_handle, false, &state, &mode);
+                                }
                             }
-                            return None;
                         }
+                        _ => {}
+                    }
+                },
+            );
 
-                        // Single-key triggers
-                        if trigger == TriggerKey::Fn && keycode == macos_keycodes::FN {
-                            handle_key_event(&app_handle, false, &state, &mode);
-                        } else if let TriggerKey::Custom { keycode: custom_kc } = &trigger {
-                            if keycode == *custom_kc {
-                                handle_key_event(&app_handle, false, &state, &mode);
-                            }
-                        }
+            match tap_result {
+                Ok(tap) => {
+                    if ticket.start_cancelled() {
+                        return;
                     }
-                    _ => {}
+                    log::info!("[hotkey-listener] CGEventTap created successfully");
+                    unsafe {
+                        let loop_source = match tap.mach_port.create_runloop_source(0) {
+                            Ok(source) => source,
+                            Err(_) => {
+                                ticket.fail("Failed to create hotkey runloop source");
+                                return;
+                            }
+                        };
+                        let current_run_loop = CFRunLoop::get_current();
+                        current_run_loop.add_source(&loop_source, kCFRunLoopCommonModes);
+                        tap.enable();
+                        let exited = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                        let stopper = crate::plugins::permission_health::RunLoopStopper::new(
+                            cancelled.clone(),
+                            exited.clone(),
+                            current_run_loop.clone(),
+                        );
+                        if let Err(error) = ticket.publish(stopper) {
+                            current_run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
+                            tap.invalidate();
+                            drop(loop_source);
+                            drop(tap);
+                            if let Ok(mut exited) = exited.0.lock() {
+                                *exited = true;
+                            }
+                            exited.1.notify_all();
+                            ticket.finish();
+                            log::error!("[hotkey-listener] Failed to publish tap: {error}");
+                            return;
+                        }
+                        log::info!(
+                            "[hotkey-listener] RunLoop started, listening for hotkey events..."
+                        );
+                        while !cancelled.load(Ordering::Acquire) {
+                            CFRunLoop::run_in_mode(
+                                core_foundation::runloop::kCFRunLoopDefaultMode,
+                                Duration::from_millis(250),
+                                false,
+                            );
+                        }
+                        current_run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
+                        tap.invalidate();
+                        drop(loop_source);
+                        drop(tap);
+                        if let Ok(mut value) = exited.0.lock() {
+                            *value = true;
+                        }
+                        exited.1.notify_all();
+                        ticket.finish();
+                        log::info!("[hotkey-listener] RunLoop stopped");
+                    }
                 }
-
-                None
-            },
-        );
-
-        match tap_result {
-            Ok(tap) => {
-                log::info!("[hotkey-listener] CGEventTap created successfully");
-                unsafe {
-                    let loop_source = tap
-                        .mach_port
-                        .create_runloop_source(0)
-                        .expect("Failed to create runloop source");
-                    let current_run_loop = CFRunLoop::get_current();
-                    current_run_loop.add_source(&loop_source, kCFRunLoopCommonModes);
-                    tap.enable();
-                    if let Ok(mut guard) = run_loop_ref.lock() {
-                        *guard = Some(current_run_loop);
-                    }
-                    log::info!("[hotkey-listener] RunLoop started, listening for hotkey events...");
-                    CFRunLoop::run_current();
-                    if let Ok(mut guard) = run_loop_ref.lock() {
-                        *guard = None;
-                    }
-                    log::info!("[hotkey-listener] RunLoop stopped");
+                Err(()) => {
+                    ticket.fail("Failed to create hotkey CGEventTap");
+                    log::error!("[hotkey-listener] Failed to create CGEventTap");
                 }
             }
-            Err(()) => {
-                log::error!("[hotkey-listener] ERROR: Failed to create CGEventTap!");
-                log::error!(
-                    "[hotkey-listener] Go to System Settings > Privacy & Security > Accessibility"
-                );
-                log::error!("[hotkey-listener] and add this application.");
-                let _ = app_handle_error.emit(
-                    "hotkey:error",
-                    serde_json::json!({
-                        "error": "accessibility_permission",
-                        "message": "CGEventTap creation failed. Grant Accessibility permission."
-                    }),
-                );
-            }
-        }
-    });
+        })
+        .map(|_| ())
+        .map_err(|error| format!("Failed to spawn hotkey listener: {error}"))
 }
 
 #[cfg(target_os = "macos")]
-fn stop_existing_event_tap(run_loop_ref: &Arc<Mutex<Option<core_foundation::runloop::CFRunLoop>>>) {
-    if let Ok(guard) = run_loop_ref.lock() {
-        if let Some(ref rl) = *guard {
-            rl.stop();
-            log::info!("[hotkey-listener] Stopped existing CFRunLoop");
-        }
-    }
+pub(crate) fn hotkey_tap_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.state::<HotkeyListenerState>().tap_ready()
 }
 
 #[tauri::command]
@@ -905,38 +989,30 @@ pub fn cancel_hotkey_recording(state: tauri::State<'_, HotkeyListenerState>) {
     log::info!("[hotkey-listener] Recording mode cancelled");
 }
 
-#[tauri::command]
-pub fn reinitialize_hotkey_listener<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        if !check_accessibility_permission() {
-            return Err("Accessibility permission not granted".to_string());
+#[tauri::command(async)]
+pub async fn reinitialize_hotkey_listener<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let result =
+                crate::plugins::permission_health::ensure_input_monitors_blocking(app.clone());
+            if result.is_ok() {
+                log::info!("[hotkey-listener] Reinitialized hotkey listener");
+            }
+            result
         }
 
-        let state = app.state::<HotkeyListenerState>();
-
-        stop_existing_event_tap(&state.run_loop_ref);
-
-        std::thread::sleep(std::time::Duration::from_millis(200));
-
-        state.reset_key_states();
-
-        let hook_state = state.inner().clone();
-        start_event_tap(app, hook_state);
-
-        log::info!("[hotkey-listener] Reinitialized hotkey listener");
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        // The Windows hook persists across reinit; just clear any stale key/voice-flow state
-        // so voice_active can never be stuck true after a reinitialize.
-        let state = app.state::<HotkeyListenerState>();
-        state.reset_key_states();
-        log::info!("[hotkey-listener] Reinitialized (Windows no-op restart; key states reset)");
-        Ok(())
-    }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Preserve the persistent Windows hook; only clear stale native key/voice state.
+            let state = app.state::<HotkeyListenerState>();
+            state.reset_key_states();
+            log::info!("[hotkey-listener] Reinitialized (Windows no-op restart; key states reset)");
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|error| format!("Hotkey reinitialize task failed: {error}"))?
 }
 
 // ========== Windows Implementation ==========
@@ -1746,9 +1822,10 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                 is_toggled_on: Arc::new(AtomicBool::new(false)),
                 voice_active: Arc::new(AtomicBool::new(false)),
                 #[cfg(target_os = "macos")]
-                run_loop_ref: Arc::new(Mutex::new(None)),
+                tap: crate::plugins::permission_health::lifecycle::Slot::new(),
             };
 
+            #[cfg(not(target_os = "macos"))]
             let hook_state = state.clone();
 
             app.manage(state);
@@ -1765,7 +1842,6 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                         log::info!("[hotkey-listener] WARNING: Still no Accessibility permission.");
                     }
                 }
-                start_event_tap(app.clone(), hook_state);
             }
 
             #[cfg(target_os = "windows")]
@@ -1807,7 +1883,7 @@ mod tests {
             is_toggled_on: Arc::new(AtomicBool::new(false)),
             voice_active: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "macos")]
-            run_loop_ref: Arc::new(Mutex::new(None)),
+            tap: crate::plugins::permission_health::lifecycle::Slot::new(),
         }
     }
 

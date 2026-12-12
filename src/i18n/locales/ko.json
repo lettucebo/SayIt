@@ -614,6 +614,46 @@
     "noAiSuggestionsEnabled": "스마트 사전 학습이 켜져 있습니다. 전사를 수정하면 새 용어가 자동으로 학습됩니다",
     "importHint": "다른 도구(예: Typeless)에서 이전하시나요? '설정 → 백업 및 복원'에서 단어 목록(.txt/.csv/.json)을 가져오세요."
   },
+  "permissionHealth": {
+    "title": "권한 및 준비 상태",
+    "description": "음성 입력과 수정 학습에 필요한 시스템 권한 및 서비스 설정을 확인합니다.",
+    "sidebarAlert": "{count}개 설정을 확인해야 합니다",
+    "optional": "선택 기능",
+    "columns": { "item": "항목", "status": "상태", "action": "작업" },
+    "states": {
+      "granted": "허용됨",
+      "denied": "차단됨",
+      "notDetermined": "미결정",
+      "restricted": "제한됨",
+      "unknown": "확인 불가",
+      "notApplicable": "해당 없음",
+      "ready": "준비됨",
+      "missing": "설정 안 됨",
+      "enabled": "사용",
+      "disabled": "사용 안 함",
+      "monitorsMissing": "입력 모니터가 시작되지 않음"
+    },
+    "rows": {
+      "accessibility": { "title": "손쉬운 사용", "description": "전역 단축키와 녹음 중단 보호를 허용합니다." },
+      "inputMonitoring": { "title": "입력 모니터링", "description": "SayIt이 지정한 트리거 키를 감지하도록 허용합니다." },
+      "microphone": { "title": "마이크", "description": "SayIt이 음성을 녹음하고 변환하도록 허용합니다." },
+      "monitors": { "title": "입력 모니터", "description": "전역 단축키와 키보드 수정 모니터를 시작합니다." },
+      "transcriptionKey": { "title": "음성 변환 연결", "description": "Groq, Azure, Gemini, Microsoft MAI를 지원합니다." },
+      "dictionary": { "title": "스마트 사전", "description": "선택적으로 수정한 텍스트에서 용어를 학습합니다." },
+      "apiKey": { "title": "텍스트 정리 연결", "description": "선택적으로 Groq, OpenAI, Anthropic, Gemini 또는 Azure를 사용합니다." }
+    },
+    "actions": { "retry": "다시 시도", "openSettings": "시스템 설정 열기", "configure": "설정으로 이동" },
+    "recoverySuccess": "입력 모니터가 준비되었습니다.",
+    "recoveryFailed": "입력 모니터가 아직 준비되지 않았습니다. 시스템 권한을 확인한 뒤 다시 시도하세요.",
+    "recoveryFailedMac": "입력 모니터가 아직 준비되지 않았습니다. SayIt을 다시 여세요. 방금 업데이트했다면 시스템 설정에서 SayIt을 제거한 후 다시 추가하세요.",
+    "microphoneDenied": "마이크 접근이 차단되었습니다. 개인정보 보호 및 보안에서 SayIt을 허용한 뒤 다시 시도하세요.",
+    "windowsMicrophone": "Windows에서 마이크 접근이 차단되었습니다. 데스크톱 앱과 SayIt의 마이크 접근을 허용한 뒤 다시 시도하세요.",
+    "dictionary": {
+      "accessibilityDenied": "스마트 사전 수정 감지에는 손쉬운 사용 권한이 필요합니다.",
+      "inputMonitoringDenied": "스마트 사전 수정 감지에는 입력 모니터링 권한이 필요합니다.",
+      "monitorsNotReady": "입력 모니터를 시작하는 중입니다. 자동 복구가 백그라운드에서 계속 시도합니다."
+    }
+  },
   "accessibility": {
     "title": "손쉬운 사용 권한 필요",
     "description": "SayIt은 글로벌 단축키를 감지하기 위해 '손쉬운 사용' 권한이 필요합니다. 권한이 없으면 단축키 기능을 사용할 수 없습니다.",

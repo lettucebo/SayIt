@@ -24,6 +24,7 @@ const {
   mockAddTranscription,
   mockUpdateTranscriptionOnRetrySuccess,
   mockAddApiUsage,
+  mockCaptureError,
   listenerCallbackMap,
   unlistenFunctionList,
 } = vi.hoisted(() => {
@@ -138,6 +139,7 @@ const {
     mockAddTranscription: vi.fn().mockResolvedValue(undefined),
     mockUpdateTranscriptionOnRetrySuccess: vi.fn().mockResolvedValue(undefined),
     mockAddApiUsage: vi.fn().mockResolvedValue(undefined),
+    mockCaptureError: vi.fn(),
     listenerCallbackMap,
     unlistenFunctionList,
   };
@@ -231,7 +233,7 @@ vi.mock("../../src/lib/vocabularyAnalyzer", () => ({
 }));
 
 vi.mock("../../src/lib/sentry", () => ({
-  captureError: vi.fn(),
+  captureError: mockCaptureError,
 }));
 
 vi.mock("../../src/stores/useSettingsStore", () => ({
@@ -336,6 +338,10 @@ function triggerHotkeyEvent(eventName: string, payload: unknown = undefined) {
   callback({ payload });
 }
 
+function pendingRecordingStarts() {
+  return mockInvoke.mock.calls.filter((call) => call[0] === "start_recording");
+}
+
 function createDeferredPromise<T>() {
   let resolvePromise!: (value: T) => void;
   let rejectPromise!: (error?: unknown) => void;
@@ -393,6 +399,13 @@ function createMockInvokeHandler(options?: {
         return DEFAULT_TRANSCRIBE_RESULT;
       case "get_hud_target_position":
         return { monitorKey: "test", x: 100, y: 0 };
+      case "get_permission_status":
+        return {
+          accessibility: "granted",
+          inputMonitoring: "granted",
+          microphone: "granted",
+          monitorsReady: true,
+        };
       default:
         return undefined;
     }
@@ -459,6 +472,7 @@ describe("useVoiceFlowStore", () => {
       .mockClear()
       .mockResolvedValue(undefined);
     mockAddApiUsage.mockClear().mockResolvedValue(undefined);
+    mockCaptureError.mockClear();
     mockGetCurrentWindow.mockClear();
     mockHudShow.mockClear().mockResolvedValue(undefined);
     mockHudHide.mockClear().mockResolvedValue(undefined);
@@ -543,6 +557,259 @@ describe("useVoiceFlowStore", () => {
       status: "recording",
       message: "voiceFlow.recording",
     });
+  });
+
+  it("[P0] Windows 麥克風遭拒時應把啟動錯誤替換為權限提示", async () => {
+    const userAgentSpy = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla Windows");
+    const baseHandler = createMockInvokeHandler();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_recording") throw new Error("microphone busy");
+      if (cmd === "get_permission_status") {
+        return {
+          accessibility: "notApplicable",
+          inputMonitoring: "notApplicable",
+          microphone: "denied",
+          monitorsReady: true,
+        };
+      }
+      return baseHandler(cmd);
+    });
+
+    try {
+      const store = useVoiceFlowStore();
+      await store.initialize();
+      triggerHotkeyEvent("hotkey:pressed");
+      await vi.waitFor(() => {
+        expect(store.status).toBe("error");
+      });
+      expect(store.message).toBe("permissionHealth.windowsMicrophone");
+      expect(mockInvoke).toHaveBeenCalledWith("get_permission_status");
+    } finally {
+      userAgentSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ["空轉錄", "" , 0.3, 0.1],
+    ["幻覺攔截", "沒有收到聲音", 0, 0],
+  ])(
+    "[P0] %s 分支在麥克風遭拒時也應替換為權限提示",
+    async (_label, rawText, peakEnergyLevel, rmsEnergyLevel) => {
+      const userAgentSpy = vi
+        .spyOn(navigator, "userAgent", "get")
+        .mockReturnValue("Mozilla Windows");
+      const baseHandler = createMockInvokeHandler({
+        transcribeResult: {
+          rawText,
+          transcriptionDurationMs: 320,
+          noSpeechProbability: 0.99,
+        },
+      });
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "stop_recording") {
+          return {
+            recordingDurationMs: 2500,
+            peakEnergyLevel,
+            rmsEnergyLevel,
+          };
+        }
+        if (cmd === "get_permission_status") {
+          return {
+            accessibility: "notApplicable",
+            inputMonitoring: "notApplicable",
+            microphone: "denied",
+            monitorsReady: true,
+          };
+        }
+        return baseHandler(cmd);
+      });
+
+      try {
+        const store = useVoiceFlowStore();
+        await store.initialize();
+        triggerHotkeyEvent("hotkey:pressed");
+        await vi.waitFor(() => expect(store.status).toBe("recording"));
+        triggerHotkeyEvent("hotkey:released");
+        await vi.waitFor(() => expect(store.status).toBe("error"));
+        expect(store.message).toBe("permissionHealth.windowsMicrophone");
+      } finally {
+        userAgentSpy.mockRestore();
+      }
+    },
+  );
+
+  it("[P0] ESC 在 start_recording 尚未回傳時應清理新啟動的錄音且拒絕重入", async () => {
+    const startDeferred = createDeferredPromise<void>();
+    const stopDeferred = createDeferredPromise<void>();
+    const baseHandler = createMockInvokeHandler();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_recording") return startDeferred.promise;
+      if (cmd === "stop_recording") return stopDeferred.promise;
+      return baseHandler(cmd);
+    });
+
+    const store = useVoiceFlowStore();
+    await store.initialize();
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => {
+      expect(
+        mockInvoke.mock.calls.filter((call) => call[0] === "start_recording"),
+      ).toHaveLength(1);
+    });
+
+    triggerHotkeyEvent("escape:pressed");
+    expect(store.status).toBe("cancelled");
+    startDeferred.resolvePromise();
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("stop_recording");
+    });
+
+    triggerHotkeyEvent("hotkey:pressed");
+    await Promise.resolve();
+    expect(
+      mockInvoke.mock.calls.filter((call) => call[0] === "start_recording"),
+    ).toHaveLength(1);
+
+    stopDeferred.resolvePromise();
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("restore_system_audio");
+    });
+  });
+
+  it("[P0] pending start cleanup 拒絕後仍不得佇列第二次錄音或出現未處理錯誤", async () => {
+    const startDeferred = createDeferredPromise<void>();
+    const stopDeferred = createDeferredPromise<void>();
+    const baseHandler = createMockInvokeHandler();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_recording") return startDeferred.promise;
+      if (cmd === "stop_recording") return stopDeferred.promise;
+      if (cmd === "restore_system_audio") throw new Error("restore failed");
+      return baseHandler(cmd);
+    });
+
+    const store = useVoiceFlowStore();
+    await store.initialize();
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(pendingRecordingStarts()).toHaveLength(1));
+    triggerHotkeyEvent("escape:pressed");
+    startDeferred.resolvePromise();
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("stop_recording"),
+    );
+
+    triggerHotkeyEvent("hotkey:pressed");
+    expect(pendingRecordingStarts()).toHaveLength(1);
+    stopDeferred.rejectPromise(new Error("stop failed"));
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("restore_system_audio"),
+    );
+  });
+
+  it("[P0] 舊轉錄回傳不得覆寫已中止後的新錄音世代", async () => {
+    const staleTranscription = createDeferredPromise<unknown>();
+    const baseHandler = createMockInvokeHandler();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "transcribe_audio") return staleTranscription.promise;
+      return baseHandler(cmd);
+    });
+
+    const store = useVoiceFlowStore();
+    await store.initialize();
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(store.status).toBe("recording"));
+    triggerHotkeyEvent("hotkey:released");
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "transcribe_audio",
+        expect.any(Object),
+      ),
+    );
+
+    triggerHotkeyEvent("escape:pressed");
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(store.status).toBe("recording"));
+    staleTranscription.resolvePromise({
+      rawText: "",
+      transcriptionDurationMs: 250,
+      noSpeechProbability: 1,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(store.status).toBe("recording");
+    expect(
+      mockInvoke.mock.calls.filter(
+        (call) => call[0] === "get_permission_status",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("[P1] start_correction_monitor 拒絕時只記錄 warn 並不回報 Sentry", async () => {
+    mockSettingsState.isSmartDictionaryEnabled = true;
+    const baseHandler = createMockInvokeHandler();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_correction_monitor") {
+        throw new Error("tap is not ready");
+      }
+      return baseHandler(cmd);
+    });
+
+    const store = useVoiceFlowStore();
+    await store.initialize();
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(store.status).toBe("recording"));
+    triggerHotkeyEvent("hotkey:released");
+    await vi.waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("start_correction_monitor", {
+        sessionId: expect.any(String),
+        sessionSequence: expect.any(Number),
+      });
+    });
+    expect(
+      mockCaptureError.mock.calls.filter(
+        (call) =>
+          call[1] &&
+          (call[1] as { step?: string }).step === "correction-detection",
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("[P0] 過期修正監控 listener 回傳後應立刻解除", async () => {
+    mockSettingsState.isSmartDictionaryEnabled = true;
+    const store = useVoiceFlowStore();
+    await store.initialize();
+
+    const staleListener = createDeferredPromise<() => void>();
+    const staleUnlisten = vi.fn();
+    mockListen.mockImplementation(
+      async (eventName: string, callback: (event: { payload: unknown }) => void) => {
+        if (eventName === "correction-monitor:result") {
+          listenerCallbackMap.set(eventName, callback);
+          return staleListener.promise;
+        }
+        const unlisten = vi.fn();
+        listenerCallbackMap.set(eventName, callback);
+        unlistenFunctionList.push(unlisten);
+        return unlisten;
+      },
+    );
+
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(store.status).toBe("recording"));
+    triggerHotkeyEvent("hotkey:released");
+    await vi.waitFor(() =>
+      expect(mockListen).toHaveBeenCalledWith(
+        "correction-monitor:result",
+        expect.any(Function),
+      ),
+    );
+
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(store.status).toBe("recording"));
+    staleListener.resolvePromise(staleUnlisten);
+    await vi.waitFor(() => expect(staleUnlisten).toHaveBeenCalledTimes(1));
   });
 
   it("[P1] Windows physical space 應以 PhysicalPosition 定位 HUD（DPI-safe，RC1）", async () => {

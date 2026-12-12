@@ -1,0 +1,1372 @@
+use std::sync::Mutex;
+
+use serde::Serialize;
+#[cfg(target_os = "macos")]
+use tauri::Manager;
+use tauri::{AppHandle, Runtime};
+
+pub mod lifecycle {
+    #![allow(dead_code)]
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+    use std::sync::Condvar;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const DRAIN_TIMEOUT: Duration = Duration::from_millis(400);
+    const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
+    type ReadyResult = Result<(), String>;
+    type ReadySender = Arc<Mutex<Option<SyncSender<ReadyResult>>>>;
+
+    fn send_ready_result(
+        sender: &SyncSender<ReadyResult>,
+        result: ReadyResult,
+        timeout: Duration,
+    ) -> Result<(), ReadyResult> {
+        let deadline = Instant::now() + timeout;
+        let mut pending = Some(result);
+        loop {
+            match sender.try_send(pending.take().unwrap()) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(value)) => return Err(value),
+                Err(TrySendError::Full(value)) => pending = Some(value),
+            }
+            if Instant::now() >= deadline {
+                return Err(pending.take().unwrap());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub trait StopHandle: Clone + Send + 'static {
+        fn stop(&self);
+        fn wait_stopped(&self, timeout: Duration) -> bool;
+    }
+
+    struct SlotState<H> {
+        generation: u64,
+        handle: Option<H>,
+        draining: Option<H>,
+        starting: Option<StartControl>,
+    }
+
+    #[derive(Clone)]
+    struct StartControl {
+        cancelled: Arc<AtomicBool>,
+        exited: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl StartControl {
+        fn new() -> Self {
+            Self {
+                cancelled: Arc::new(AtomicBool::new(false)),
+                exited: Arc::new((Mutex::new(false), Condvar::new())),
+            }
+        }
+
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::Release);
+        }
+
+        fn wait_exited(&self, timeout: Duration) -> bool {
+            let (lock, wake) = &*self.exited;
+            let Ok(exited) = lock.lock() else {
+                return false;
+            };
+            if *exited {
+                return true;
+            }
+            wake.wait_timeout(exited, timeout)
+                .map(|(exited, _)| *exited)
+                .unwrap_or(false)
+        }
+
+        fn mark_exited(&self) {
+            let (lock, wake) = &*self.exited;
+            if let Ok(mut exited) = lock.lock() {
+                *exited = true;
+            }
+            wake.notify_all();
+        }
+    }
+
+    pub struct Slot<H> {
+        state: Arc<Mutex<SlotState<H>>>,
+    }
+
+    impl<H> Clone for Slot<H> {
+        fn clone(&self) -> Self {
+            Self {
+                state: self.state.clone(),
+            }
+        }
+    }
+
+    impl<H> Slot<H>
+    where
+        H: StopHandle,
+    {
+        pub fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(SlotState {
+                    generation: 0,
+                    handle: None,
+                    draining: None,
+                    starting: None,
+                })),
+            }
+        }
+
+        pub fn ready(&self) -> bool {
+            self.state
+                .lock()
+                .map(|state| state.handle.is_some())
+                .unwrap_or(false)
+        }
+
+        pub fn stop(&self) {
+            let (old, starting) = match self.state.lock() {
+                Ok(mut state) => {
+                    let old = state.handle.take();
+                    if old.is_some() {
+                        state.generation = state.generation.wrapping_add(1);
+                        state.draining = old.clone();
+                    }
+                    let starting = state.starting.clone();
+                    if starting.is_some() {
+                        state.generation = state.generation.wrapping_add(1);
+                    }
+                    (old, starting)
+                }
+                Err(_) => (None, None),
+            };
+            if let Some(starting) = starting {
+                starting.cancel();
+            }
+            if let Some(old) = old {
+                old.stop();
+            }
+        }
+
+        pub fn ensure<F>(&self, start: F) -> Result<(), String>
+        where
+            F: FnOnce(Ticket<H>) -> Result<(), String>,
+        {
+            self.ensure_with_publish_timeout(start, PUBLISH_TIMEOUT)
+        }
+
+        fn ensure_with_publish_timeout<F>(
+            &self,
+            start: F,
+            publish_timeout: Duration,
+        ) -> Result<(), String>
+        where
+            F: FnOnce(Ticket<H>) -> Result<(), String>,
+        {
+            enum Next<H> {
+                Ready,
+                WaitDrain(H, u64),
+                WaitStart(StartControl, u64),
+                Start(Ticket<H>, Receiver<Result<(), String>>),
+            }
+
+            let next = {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "按鍵監聽狀態鎖定失敗".to_string())?;
+                if state.handle.is_some() {
+                    Next::Ready
+                } else if let Some(old) = state.draining.clone() {
+                    Next::WaitDrain(old, state.generation)
+                } else if let Some(starting) = state.starting.clone() {
+                    Next::WaitStart(starting, state.generation)
+                } else {
+                    state.generation = state.generation.wrapping_add(1);
+                    let generation = state.generation;
+                    let start_control = StartControl::new();
+                    state.starting = Some(start_control.clone());
+                    let (sender, receiver) = sync_channel(0);
+                    let ticket = Ticket {
+                        slot: self.clone(),
+                        generation,
+                        ready: Arc::new(Mutex::new(Some(sender))),
+                        start_control,
+                    };
+                    Next::Start(ticket, receiver)
+                }
+            };
+
+            match next {
+                Next::Ready => Ok(()),
+                Next::WaitDrain(old, generation) => {
+                    if !old.wait_stopped(DRAIN_TIMEOUT) {
+                        return Err("舊按鍵監聽尚未停止".to_string());
+                    }
+                    if let Ok(mut state) = self.state.lock() {
+                        if state.generation == generation {
+                            state.draining = None;
+                        }
+                    }
+                    self.ensure_with_publish_timeout(start, publish_timeout)
+                }
+                Next::WaitStart(starting, generation) => {
+                    if !starting.wait_exited(DRAIN_TIMEOUT) {
+                        return Err("舊按鍵監聽尚未停止".to_string());
+                    }
+                    if let Ok(mut state) = self.state.lock() {
+                        if state.generation == generation {
+                            state.starting = None;
+                        }
+                    }
+                    self.ensure_with_publish_timeout(start, publish_timeout)
+                }
+                Next::Start(ticket, receiver) => {
+                    if let Err(error) = start(ticket.clone()) {
+                        ticket.fail_before_worker(error.clone());
+                        return Err(error);
+                    }
+                    receiver.recv_timeout(publish_timeout).map_err(|_| {
+                        ticket.timeout();
+                        "按鍵監聽啟動逾時".to_string()
+                    })?
+                }
+            }
+        }
+    }
+
+    impl<H> Default for Slot<H>
+    where
+        H: StopHandle,
+    {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[derive(Clone)]
+    pub struct Ticket<H> {
+        slot: Slot<H>,
+        generation: u64,
+        ready: ReadySender,
+        start_control: StartControl,
+    }
+
+    pub struct WorkerExit {
+        control: StartControl,
+    }
+
+    impl Drop for WorkerExit {
+        fn drop(&mut self) {
+            self.control.mark_exited();
+        }
+    }
+
+    impl<H> Ticket<H>
+    where
+        H: StopHandle,
+    {
+        pub fn start_cancelled(&self) -> bool {
+            self.start_control.cancelled.load(Ordering::Acquire)
+        }
+
+        pub fn worker_guard(&self) -> WorkerExit {
+            WorkerExit {
+                control: self.start_control.clone(),
+            }
+        }
+
+        pub fn is_current(&self) -> bool {
+            self.slot
+                .state
+                .lock()
+                .map(|state| state.generation == self.generation)
+                .unwrap_or(false)
+        }
+
+        pub fn publish(&self, handle: H) -> Result<(), String> {
+            let sender = {
+                let mut state = self
+                    .slot
+                    .state
+                    .lock()
+                    .map_err(|_| "按鍵監聽狀態鎖定失敗".to_string())?;
+                if state.generation != self.generation {
+                    return Err("按鍵監聽啟動已過期".to_string());
+                }
+                state.handle = Some(handle);
+                state.starting = None;
+                self.ready
+                    .lock()
+                    .map_err(|_| "按鍵監聽啟動通知鎖定失敗".to_string())?
+                    .take()
+            };
+            if let Some(sender) = sender {
+                send_ready_result(&sender, Ok(()), PUBLISH_TIMEOUT)
+                    .map_err(|_| "按鍵監聽啟動等待者已離開".to_string())?;
+            }
+            Ok(())
+        }
+
+        pub fn fail(&self, message: impl Into<String>) {
+            let message = message.into();
+            self.start_control.cancel();
+            if self.is_current() {
+                if let Ok(mut state) = self.slot.state.lock() {
+                    if state.generation == self.generation {
+                        state.generation = state.generation.wrapping_add(1);
+                    }
+                }
+            }
+            self.notify(Err(message));
+        }
+
+        fn fail_before_worker(&self, message: impl Into<String>) {
+            let _message = message.into();
+            self.start_control.cancel();
+            if let Ok(mut state) = self.slot.state.lock() {
+                if state.generation == self.generation {
+                    state.generation = state.generation.wrapping_add(1);
+                }
+            }
+            if let Ok(mut ready) = self.ready.lock() {
+                ready.take();
+            }
+            self.start_control.mark_exited();
+        }
+
+        fn timeout(&self) {
+            self.start_control.cancel();
+            let old = match self.slot.state.lock() {
+                Ok(mut state) => {
+                    if state.generation != self.generation {
+                        return;
+                    }
+                    state.generation = state.generation.wrapping_add(1);
+                    let old = state.handle.take();
+                    state.draining = old.clone();
+                    old
+                }
+                Err(_) => return,
+            };
+            if let Some(old) = old {
+                old.stop();
+            }
+        }
+
+        pub fn disabled(&self) {
+            let old = match self.slot.state.lock() {
+                Ok(mut state) => {
+                    if state.generation != self.generation {
+                        return;
+                    }
+                    state.generation = state.generation.wrapping_add(1);
+                    let old = state.handle.take();
+                    state.draining = old.clone();
+                    old
+                }
+                Err(_) => return,
+            };
+            if let Some(old) = old {
+                old.stop();
+            }
+        }
+
+        pub fn finish(&self) {
+            if let Ok(mut state) = self.slot.state.lock() {
+                if state.generation == self.generation {
+                    state.handle = None;
+                    state.generation = state.generation.wrapping_add(1);
+                }
+            }
+        }
+
+        fn notify(&self, result: Result<(), String>) {
+            if let Ok(mut ready) = self.ready.lock() {
+                if let Some(sender) = ready.take() {
+                    let _ = send_ready_result(&sender, result, PUBLISH_TIMEOUT);
+                }
+            }
+        }
+    }
+
+    pub fn ensure_pair<HA, HB>(
+        first: &Slot<HA>,
+        start_first: impl FnOnce(Ticket<HA>) -> Result<(), String>,
+        second: &Slot<HB>,
+        start_second: impl FnOnce(Ticket<HB>) -> Result<(), String>,
+    ) -> Result<(), String>
+    where
+        HA: StopHandle,
+        HB: StopHandle,
+    {
+        first.ensure(start_first)?;
+        second.ensure(start_second)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        #[derive(Clone)]
+        struct FakeHandle {
+            stopped: Arc<AtomicBool>,
+            exits: Arc<AtomicBool>,
+        }
+
+        impl StopHandle for FakeHandle {
+            fn stop(&self) {
+                self.stopped.store(true, Ordering::SeqCst);
+            }
+
+            fn wait_stopped(&self, timeout: Duration) -> bool {
+                if self.exits.load(Ordering::SeqCst) {
+                    return true;
+                }
+                thread::sleep(timeout.min(Duration::from_millis(5)));
+                self.exits.load(Ordering::SeqCst)
+            }
+        }
+
+        fn start_with(
+            slot_handle: FakeHandle,
+        ) -> impl FnOnce(Ticket<FakeHandle>) -> Result<(), String> {
+            move |ticket| {
+                thread::Builder::new()
+                    .name("lifecycle-test".into())
+                    .spawn(move || {
+                        ticket.publish(slot_handle).unwrap();
+                    })
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+        }
+
+        #[test]
+        fn healthy_handle_is_reused_without_starting_again() {
+            let slot = Slot::new();
+            let starts = Arc::new(AtomicUsize::new(0));
+            slot.ensure(|ticket| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                thread::spawn(move || {
+                    ticket
+                        .publish(FakeHandle {
+                            stopped: Arc::new(AtomicBool::new(false)),
+                            exits: Arc::new(AtomicBool::new(true)),
+                        })
+                        .unwrap();
+                });
+                Ok(())
+            })
+            .unwrap();
+
+            slot.ensure(|_| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(starts.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn draining_timeout_refuses_to_create_new_handle() {
+            let slot = Slot::new();
+            let old = FakeHandle {
+                stopped: Arc::new(AtomicBool::new(false)),
+                exits: Arc::new(AtomicBool::new(false)),
+            };
+            slot.ensure(start_with(old.clone())).unwrap();
+            slot.stop();
+
+            let started = Arc::new(AtomicBool::new(false));
+            let result = slot.ensure(|_| {
+                started.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+
+            assert!(result.is_err());
+            assert!(!started.load(Ordering::SeqCst));
+            assert!(old.stopped.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn exited_handle_releases_draining_slot() {
+            let slot = Slot::new();
+            let old = FakeHandle {
+                stopped: Arc::new(AtomicBool::new(false)),
+                exits: Arc::new(AtomicBool::new(false)),
+            };
+            slot.ensure(start_with(old.clone())).unwrap();
+            slot.stop();
+            old.exits.store(true, Ordering::SeqCst);
+
+            slot.ensure(start_with(FakeHandle {
+                stopped: Arc::new(AtomicBool::new(false)),
+                exits: Arc::new(AtomicBool::new(true)),
+            }))
+            .unwrap();
+            assert!(slot.ready());
+        }
+
+        #[test]
+        fn unfinished_startup_refuses_overlapping_handle_creation() {
+            let slot: Slot<FakeHandle> = Slot::new();
+            let first = slot.ensure_with_publish_timeout(|_| Ok(()), Duration::from_millis(5));
+            assert!(first.unwrap_err().contains("逾時"));
+
+            let started = Arc::new(AtomicBool::new(false));
+            let second = slot.ensure_with_publish_timeout(
+                |_| {
+                    started.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                Duration::from_millis(5),
+            );
+            assert!(second.is_err());
+            assert!(!started.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn synchronous_start_failure_releases_slot_for_retry() {
+            let slot: Slot<FakeHandle> = Slot::new();
+            assert!(slot.ensure(|_| Err("spawn failed".into())).is_err());
+            slot.ensure(start_with(FakeHandle {
+                stopped: Arc::new(AtomicBool::new(false)),
+                exits: Arc::new(AtomicBool::new(true)),
+            }))
+            .unwrap();
+            assert!(slot.ready());
+        }
+
+        #[test]
+        fn generation_expiry_rejects_old_ticket() {
+            let slot = Slot::new();
+            let ticket_holder = Arc::new(Mutex::new(None));
+            let holder = ticket_holder.clone();
+            slot.ensure(move |ticket| {
+                thread::spawn(move || {
+                    *holder.lock().unwrap() = Some(ticket.clone());
+                    ticket
+                        .publish(FakeHandle {
+                            stopped: Arc::new(AtomicBool::new(false)),
+                            exits: Arc::new(AtomicBool::new(true)),
+                        })
+                        .unwrap();
+                });
+                Ok(())
+            })
+            .unwrap();
+            let ticket = ticket_holder.lock().unwrap().take().unwrap();
+
+            slot.stop();
+            assert!(!ticket.is_current());
+            assert!(ticket
+                .publish(FakeHandle {
+                    stopped: Arc::new(AtomicBool::new(false)),
+                    exits: Arc::new(AtomicBool::new(true)),
+                })
+                .is_err());
+        }
+
+        #[test]
+        fn ensure_pair_starts_both_without_replacing_healthy_slots() {
+            let first = Slot::new();
+            let second = Slot::new();
+            let starts = Arc::new(AtomicUsize::new(0));
+
+            for _ in 0..2 {
+                ensure_pair(
+                    &first,
+                    |ticket| {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        thread::spawn(move || {
+                            ticket
+                                .publish(FakeHandle {
+                                    stopped: Arc::new(AtomicBool::new(false)),
+                                    exits: Arc::new(AtomicBool::new(true)),
+                                })
+                                .unwrap();
+                        });
+                        Ok(())
+                    },
+                    &second,
+                    |ticket| {
+                        starts.fetch_add(1, Ordering::SeqCst);
+                        thread::spawn(move || {
+                            ticket
+                                .publish(FakeHandle {
+                                    stopped: Arc::new(AtomicBool::new(false)),
+                                    exits: Arc::new(AtomicBool::new(true)),
+                                })
+                                .unwrap();
+                        });
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
+
+            assert_eq!(starts.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_impl::RunLoopStopper;
+#[cfg(target_os = "macos")]
+pub use macos_impl::{raw_event_flags, raw_event_integer, RawEventTap};
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub enum PermissionState {
+    Granted,
+    Denied,
+    NotDetermined,
+    Restricted,
+    Unknown,
+    NotApplicable,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionStatus {
+    pub accessibility: PermissionState,
+    pub input_monitoring: PermissionState,
+    pub microphone: PermissionState,
+    pub monitors_ready: bool,
+}
+
+static RECOVERY: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use super::*;
+    use crate::plugins::{hotkey_listener, keyboard_monitor};
+    use core_foundation::runloop::CFRunLoop;
+    use core_foundation::{base::TCFType, mach_port::CFMachPort};
+    use core_graphics::{
+        event::{
+            CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+            CGEventType,
+        },
+        sys::CGEventRef,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    extern "C" {}
+
+    type RawEventTapCallback =
+        Box<dyn Fn(core_graphics::event::CGEventTapProxy, CGEventType, CGEventRef)>;
+    type RawEventTapCallbackInternal = unsafe extern "C" fn(
+        core_graphics::event::CGEventTapProxy,
+        CGEventType,
+        CGEventRef,
+        *const std::ffi::c_void,
+    ) -> CGEventRef;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventTapCreate(
+            tap: CGEventTapLocation,
+            place: CGEventTapPlacement,
+            options: CGEventTapOptions,
+            events_of_interest: u64,
+            callback: RawEventTapCallbackInternal,
+            user_info: *const std::ffi::c_void,
+        ) -> core_foundation::mach_port::CFMachPortRef;
+        fn CGEventTapEnable(tap: core_foundation::mach_port::CFMachPortRef, enable: bool);
+        fn CGEventGetIntegerValueField(event: CGEventRef, field: CGEventField) -> i64;
+        fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
+    }
+
+    unsafe extern "C" fn raw_event_tap_callback(
+        proxy: core_graphics::event::CGEventTapProxy,
+        event_type: CGEventType,
+        event: CGEventRef,
+        user_info: *const std::ffi::c_void,
+    ) -> CGEventRef {
+        if matches!(
+            event_type,
+            CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+        ) {
+            let callback = user_info as *const RawEventTapCallback;
+            (*callback)(proxy, event_type, event);
+            return event;
+        }
+        if event.is_null() {
+            return event;
+        }
+        let callback = user_info as *const RawEventTapCallback;
+        (*callback)(proxy, event_type, event);
+        event
+    }
+
+    pub struct RawEventTap {
+        pub mach_port: CFMachPort,
+        _callback_ref: Box<RawEventTapCallback>,
+    }
+
+    impl RawEventTap {
+        pub fn new<F>(
+            tap: CGEventTapLocation,
+            place: CGEventTapPlacement,
+            options: CGEventTapOptions,
+            events: Vec<CGEventType>,
+            callback: F,
+        ) -> Result<Self, ()>
+        where
+            F: Fn(core_graphics::event::CGEventTapProxy, CGEventType, CGEventRef) + 'static,
+        {
+            let callback: RawEventTapCallback = Box::new(callback);
+            let callback_ref = Box::new(callback);
+            let callback_ptr = Box::into_raw(callback_ref);
+            let event_mask = events.iter().fold(0_u64, |mask, event_type| {
+                mask | (1_u64 << *event_type as u64)
+            });
+            let tap_ref = unsafe {
+                CGEventTapCreate(
+                    tap,
+                    place,
+                    options,
+                    event_mask,
+                    raw_event_tap_callback,
+                    callback_ptr.cast(),
+                )
+            };
+            if tap_ref.is_null() {
+                unsafe {
+                    drop(Box::from_raw(callback_ptr));
+                }
+                return Err(());
+            }
+            Ok(Self {
+                mach_port: unsafe { CFMachPort::wrap_under_create_rule(tap_ref) },
+                _callback_ref: unsafe { Box::from_raw(callback_ptr) },
+            })
+        }
+
+        pub fn enable(&self) {
+            unsafe {
+                CGEventTapEnable(self.mach_port.as_concrete_TypeRef(), true);
+            }
+        }
+
+        pub fn invalidate(&self) {
+            use core_foundation::mach_port::CFMachPortInvalidate;
+            unsafe {
+                CFMachPortInvalidate(self.mach_port.as_concrete_TypeRef());
+            }
+        }
+    }
+
+    pub fn raw_event_integer(event: CGEventRef, field: CGEventField) -> i64 {
+        unsafe { CGEventGetIntegerValueField(event, field) }
+    }
+
+    pub fn raw_event_flags(event: CGEventRef) -> CGEventFlags {
+        unsafe { CGEventGetFlags(event) }
+    }
+
+    #[derive(Clone)]
+    pub struct RunLoopStopper {
+        cancelled: Arc<AtomicBool>,
+        exited: Arc<(Mutex<bool>, Condvar)>,
+        run_loop: CFRunLoop,
+    }
+
+    impl RunLoopStopper {
+        pub fn new(
+            cancelled: Arc<AtomicBool>,
+            exited: Arc<(Mutex<bool>, Condvar)>,
+            run_loop: CFRunLoop,
+        ) -> Self {
+            Self {
+                cancelled,
+                exited,
+                run_loop,
+            }
+        }
+    }
+
+    impl lifecycle::StopHandle for RunLoopStopper {
+        fn stop(&self) {
+            self.cancelled.store(true, Ordering::Release);
+            self.run_loop.stop();
+        }
+
+        fn wait_stopped(&self, timeout: Duration) -> bool {
+            let (lock, wake) = &*self.exited;
+            let Ok(exited) = lock.lock() else {
+                return false;
+            };
+            if *exited {
+                return true;
+            }
+            wake.wait_timeout(exited, timeout)
+                .map(|(exited, _)| *exited)
+                .unwrap_or(false)
+        }
+    }
+
+    #[derive(Default)]
+    struct WatchdogState {
+        shutdown: bool,
+        wake_generation: u64,
+    }
+
+    static WATCHDOG_STATE: Mutex<WatchdogState> = Mutex::new(WatchdogState {
+        shutdown: false,
+        wake_generation: 0,
+    });
+    static WATCHDOG_CONDVAR: Condvar = Condvar::new();
+    static WATCHDOG_THREAD: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
+
+    pub(super) fn start_watchdog<R: Runtime>(app: AppHandle<R>) {
+        let join = WATCHDOG_THREAD.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = join.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        if let Ok(mut state) = WATCHDOG_STATE.lock() {
+            state.shutdown = false;
+            state.wake_generation = state.wake_generation.wrapping_add(1);
+        }
+        WATCHDOG_CONDVAR.notify_all();
+        let thread = std::thread::Builder::new()
+            .name("permission-health-watchdog".to_string())
+            .spawn(move || watchdog_loop(app));
+        *guard = thread.ok();
+    }
+
+    pub(super) fn stop_watchdog() {
+        if let Ok(mut state) = WATCHDOG_STATE.lock() {
+            state.shutdown = true;
+            state.wake_generation = state.wake_generation.wrapping_add(1);
+        }
+        WATCHDOG_CONDVAR.notify_all();
+        if let Some(join) = WATCHDOG_THREAD.get() {
+            if let Ok(mut guard) = join.lock() {
+                if let Some(thread) = guard.take() {
+                    let _ = thread.join();
+                }
+            }
+        }
+    }
+
+    pub(super) fn wake_watchdog() {
+        if let Ok(mut state) = WATCHDOG_STATE.lock() {
+            state.wake_generation = state.wake_generation.wrapping_add(1);
+        }
+        WATCHDOG_CONDVAR.notify_all();
+    }
+
+    fn watchdog_loop<R: Runtime>(app: AppHandle<R>) {
+        const HEALTHY_DELAY: Duration = Duration::from_secs(10);
+        const RETRY_DELAYS: [Duration; 4] = [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        ];
+        let mut retry_index = 0;
+        let mut previous_ax = super::accessibility_permission_state() == PermissionState::Granted;
+
+        loop {
+            let snapshot = {
+                let Ok(state) = WATCHDOG_STATE.lock() else {
+                    return;
+                };
+                if state.shutdown {
+                    return;
+                }
+                (state.wake_generation, state.shutdown)
+            };
+            if snapshot.1 {
+                return;
+            }
+
+            let ax_granted = super::accessibility_permission_state() == PermissionState::Granted;
+            let monitors_ready = hotkey_listener::hotkey_tap_ready(&app)
+                && keyboard_monitor::keyboard_tap_ready(&app);
+
+            if !previous_ax && ax_granted {
+                retry_index = 0;
+            }
+            previous_ax = ax_granted;
+
+            if ax_granted && monitors_ready {
+                retry_index = 0;
+                wait_for_watchdog(snapshot.0, HEALTHY_DELAY);
+                continue;
+            }
+
+            if !ax_granted {
+                if let (Some(hotkey), Some(keyboard)) = (
+                    app.try_state::<hotkey_listener::HotkeyListenerState>(),
+                    app.try_state::<keyboard_monitor::KeyboardMonitorState>(),
+                ) {
+                    hotkey.stop_tap();
+                    keyboard.stop_tap();
+                    super::handle_hotkey_tap_lost(&app);
+                }
+            } else if let Err(error) = super::ensure_input_monitors_blocking(app.clone()) {
+                log::warn!("[permission-health] Monitor recovery failed: {error}");
+            }
+
+            let delay = RETRY_DELAYS[retry_index.min(RETRY_DELAYS.len() - 1)];
+            retry_index = (retry_index + 1).min(RETRY_DELAYS.len() - 1);
+            let generation = WATCHDOG_STATE
+                .lock()
+                .map(|state| state.wake_generation)
+                .unwrap_or(snapshot.0);
+            wait_for_watchdog(generation, delay);
+        }
+    }
+
+    fn wait_for_watchdog(expected_generation: u64, timeout: Duration) {
+        if let Ok(state) = WATCHDOG_STATE.lock() {
+            if state.shutdown || state.wake_generation != expected_generation {
+                return;
+            }
+            drop(WATCHDOG_CONDVAR.wait_timeout(state, timeout));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn start_input_monitors<R: Runtime>(app: AppHandle<R>) {
+    macos_impl::start_watchdog(app.clone());
+    std::thread::spawn(move || {
+        if let Err(error) = ensure_input_monitors_blocking(app.clone()) {
+            log::warn!("[permission-health] Initial input monitor startup failed: {error}");
+        }
+        if !crate::plugins::hotkey_listener::hotkey_tap_ready(&app)
+            && should_emit_startup_hotkey_error(false)
+        {
+            let _ = tauri::Emitter::emit(
+                &app,
+                "hotkey:error",
+                serde_json::json!({
+                    "error": "accessibility_permission",
+                    "message": "CGEventTap creation failed. Grant Accessibility and Input Monitoring permission."
+                }),
+            );
+        }
+        macos_impl::wake_watchdog();
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn stop_watchdog() {
+    macos_impl::stop_watchdog();
+}
+
+#[cfg(target_os = "macos")]
+pub fn wake_watchdog() {
+    macos_impl::wake_watchdog();
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn should_emit_startup_hotkey_error(ready: bool) -> bool {
+    !ready
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn handle_hotkey_tap_lost<R: Runtime>(app: &AppHandle<R>) {
+    let (was_pressed, was_voice_active) = app
+        .try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
+        .map(|state| state.tap_activity_snapshot())
+        .unwrap_or((false, false));
+    let had_recording = app
+        .try_state::<crate::plugins::audio_recorder::AudioRecorderState>()
+        .map(|state| state.cancel_recording_if_active())
+        .unwrap_or(false);
+
+    if let Some(state) = app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>() {
+        state.prepare_tap_recovery();
+    }
+    if was_pressed || was_voice_active || had_recording {
+        let _ = tauri::Emitter::emit(app, "escape:pressed", ());
+    }
+    wake_watchdog();
+}
+
+#[tauri::command]
+pub fn get_permission_status<R: Runtime>(app: AppHandle<R>) -> PermissionStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let accessibility = accessibility_permission_state();
+        let input_monitoring = input_monitoring_permission_state();
+        let microphone = microphone_permission_state();
+
+        if accessibility == PermissionState::Denied {
+            if let Some(hotkey) =
+                app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
+            {
+                hotkey.stop_tap();
+            }
+            if let Some(keyboard) =
+                app.try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
+            {
+                keyboard.stop_tap();
+            }
+            handle_hotkey_tap_lost(&app);
+        }
+
+        PermissionStatus {
+            accessibility,
+            input_monitoring,
+            microphone,
+            monitors_ready: crate::plugins::hotkey_listener::hotkey_tap_ready(&app)
+                && crate::plugins::keyboard_monitor::keyboard_tap_ready(&app),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = &app;
+        PermissionStatus {
+            accessibility: PermissionState::NotApplicable,
+            input_monitoring: PermissionState::NotApplicable,
+            microphone: windows_microphone_permission(),
+            monitors_ready: true,
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        PermissionStatus {
+            accessibility: PermissionState::NotApplicable,
+            input_monitoring: PermissionState::NotApplicable,
+            microphone: PermissionState::NotApplicable,
+            monitors_ready: true,
+        }
+    }
+}
+
+#[tauri::command(async)]
+pub async fn ensure_input_monitors<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || ensure_input_monitors_blocking(app))
+        .await
+        .map_err(|error| format!("Monitor recovery task failed: {error}"))?
+}
+
+pub(crate) fn ensure_input_monitors_blocking<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    let _recovery = RECOVERY
+        .lock()
+        .map_err(|_| "按鍵監聽恢復鎖定失敗".to_string())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        if accessibility_permission_state() != PermissionState::Granted {
+            return Err("Accessibility permission not granted".to_string());
+        }
+
+        let hotkey = app.state::<crate::plugins::hotkey_listener::HotkeyListenerState>();
+        let keyboard = app.state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>();
+
+        if !hotkey.tap_ready() {
+            hotkey.prepare_tap_recovery();
+        }
+
+        lifecycle::ensure_pair(
+            &hotkey.tap_slot(),
+            |ticket| crate::plugins::hotkey_listener::start_event_tap(app.clone(), ticket),
+            &keyboard.tap_slot(),
+            |ticket| crate::plugins::keyboard_monitor::start_event_tap(app.clone(), ticket),
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn accessibility_permission_state() -> PermissionState {
+    if is_accessibility_trusted() {
+        PermissionState::Granted
+    } else {
+        PermissionState::Denied
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_accessibility_trusted() -> bool {
+    extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+    unsafe { AXIsProcessTrusted() }
+}
+
+#[cfg(target_os = "macos")]
+fn input_monitoring_permission_state() -> PermissionState {
+    use std::ffi::{c_char, c_void};
+
+    type PreflightListenEventAccess = unsafe extern "C" fn() -> bool;
+    const RTLD_DEFAULT: *mut c_void = -2_isize as *mut c_void;
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    let symbol = unsafe {
+        dlsym(
+            RTLD_DEFAULT,
+            b"CGPreflightListenEventAccess\0".as_ptr().cast(),
+        )
+    };
+    if symbol.is_null() {
+        return PermissionState::NotApplicable;
+    }
+    let preflight: PreflightListenEventAccess = unsafe { std::mem::transmute(symbol) };
+    if unsafe { preflight() } {
+        PermissionState::Granted
+    } else {
+        PermissionState::Denied
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn microphone_permission_state() -> PermissionState {
+    use objc::runtime::{Class, Object};
+
+    let Some(device_class) = Class::get("AVCaptureDevice") else {
+        return PermissionState::Unknown;
+    };
+    unsafe {
+        let responds: bool =
+            msg_send![device_class, respondsToSelector: sel!(authorizationStatusForMediaType:)];
+        if !responds {
+            return PermissionState::NotApplicable;
+        }
+        let Some(string_class) = Class::get("NSString") else {
+            return PermissionState::Unknown;
+        };
+        let audio_media_type: *mut Object = msg_send![
+            string_class,
+            stringWithUTF8String: b"soun\0".as_ptr()
+        ];
+        let status: isize =
+            msg_send![device_class, authorizationStatusForMediaType: audio_media_type];
+        match status {
+            0 => PermissionState::NotDetermined,
+            1 => PermissionState::Restricted,
+            2 => PermissionState::Denied,
+            3 => PermissionState::Granted,
+            _ => PermissionState::Unknown,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_microphone_permission() -> PermissionState {
+    use windows::core::w;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let values = [
+        read_windows_registry_string(
+            HKEY_LOCAL_MACHINE,
+            w!(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+            ),
+        ),
+        read_windows_registry_string(
+            HKEY_LOCAL_MACHINE,
+            w!(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged"
+            ),
+        ),
+        read_windows_registry_string(
+            HKEY_CURRENT_USER,
+            w!(
+                r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+            ),
+        ),
+        read_windows_registry_string(
+            HKEY_CURRENT_USER,
+            w!(
+                r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged"
+            ),
+        ),
+    ];
+    windows_microphone_permission_from_values(values.as_ref())
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_registry_string(
+    root: windows::Win32::System::Registry::HKEY,
+    subkey: windows::core::PCWSTR,
+) -> Option<String> {
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+
+    let mut data = vec![0_u16; 128];
+    let mut byte_count = (data.len() * std::mem::size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey,
+            w!("Value"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(data.as_mut_ptr().cast()),
+            Some(&mut byte_count),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let code_units = (byte_count as usize / std::mem::size_of::<u16>()).min(data.len());
+    let value = String::from_utf16_lossy(&data[..code_units]);
+    Some(value.trim_end_matches('\0').to_string())
+}
+
+fn windows_microphone_permission_from_values(values: &[Option<String>]) -> PermissionState {
+    if values
+        .iter()
+        .filter_map(Option::as_deref)
+        .any(|value| value == "Deny")
+    {
+        PermissionState::Denied
+    } else {
+        PermissionState::Unknown
+    }
+}
+
+#[tauri::command(async)]
+pub async fn open_privacy_settings(pane: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || open_privacy_settings_blocking(&pane))
+        .await
+        .map_err(|error| format!("Privacy settings task failed: {error}"))?
+}
+
+fn open_privacy_settings_blocking(pane: &str) -> Result<(), String> {
+    if !privacy_pane_allowed(pane) {
+        return Err(format!("Unsupported privacy settings pane: {pane}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let target = match pane {
+            "accessibility" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            "inputMonitoring" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+            }
+            "microphone" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            _ => unreachable!("privacy pane allowlist changed"),
+        };
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:privacy-microphone"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pane;
+        Err("Opening privacy settings is unsupported on this platform".to_string())
+    }
+}
+
+fn privacy_pane_allowed(pane: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(pane, "accessibility" | "inputMonitoring" | "microphone")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        pane == "microphone"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pane;
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_registry_mapping_refuses_allow_only_results() {
+        let values = [
+            Some("Allow".to_string()),
+            None,
+            Some("Allow".to_string()),
+            None,
+        ];
+        assert_eq!(
+            windows_microphone_permission_from_values(&values),
+            PermissionState::Unknown
+        );
+    }
+
+    #[test]
+    fn windows_registry_mapping_denies_when_any_of_four_keys_denies() {
+        for denied_index in 0..4 {
+            let mut values: Vec<Option<String>> = vec![Some("Allow".to_string()); 4];
+            values[denied_index] = Some("Deny".to_string());
+            assert_eq!(
+                windows_microphone_permission_from_values(&values),
+                PermissionState::Denied
+            );
+        }
+    }
+
+    #[test]
+    fn privacy_pane_allowlist_rejects_unknown_panes() {
+        assert!(!privacy_pane_allowed("unknown"));
+        assert!(open_privacy_settings_blocking("unknown").is_err());
+        #[cfg(target_os = "windows")]
+        {
+            assert!(privacy_pane_allowed("microphone"));
+            assert!(!privacy_pane_allowed("accessibility"));
+            assert!(!privacy_pane_allowed("inputMonitoring"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(privacy_pane_allowed("accessibility"));
+            assert!(privacy_pane_allowed("inputMonitoring"));
+            assert!(privacy_pane_allowed("microphone"));
+        }
+    }
+
+    #[test]
+    fn startup_error_is_emitted_only_when_hotkey_is_not_ready() {
+        assert!(should_emit_startup_hotkey_error(false));
+        assert!(!should_emit_startup_hotkey_error(true));
+    }
+}

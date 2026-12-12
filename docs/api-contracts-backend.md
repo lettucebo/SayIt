@@ -104,14 +104,17 @@ invoke('get_build_arch') → string
 - **用途**：回傳實際 Rust target architecture（例如 `aarch64` / `x86_64`），供 Sidebar 顯示 `ARM64` / `x64`。架構只在 runtime 查詢，避免把不同架構字串寫進 Vite bundle 而破壞各平台共用 chunk hash / Sentry sourcemap。
 - **錯誤**：此 command 固定成功；前端仍對 invoke 失敗降級為只顯示版本號。
 
-### 2.2 熱鍵（8 個 · `plugins/hotkey_listener.rs`，`update_hotkey_config` 在 `lib.rs`）
+### 2.2 熱鍵與權限健康（11 個 · `plugins/hotkey_listener.rs`、`permission_health.rs`，`update_hotkey_config` 在 `lib.rs`）
 
 | Command                                  | 簽名                                                                   |
 | ---------------------------------------- | ---------------------------------------------------------------------- |
 | `update_hotkey_config`                   | `(trigger_key, trigger_mode) → Result<(), String>`                     |
 | `check_accessibility_permission_command` | `() → bool`（macOS only，Windows 永遠回 true）                         |
 | `open_accessibility_settings`            | `() → Result<(), String>`                                              |
-| `reinitialize_hotkey_listener`           | `(app: AppHandle) → Result<(), String>`                                |
+| `reinitialize_hotkey_listener`           | async；`(app: AppHandle) → Result<(), String>`；macOS 走共用監聽恢復，Windows 保留 `reset_key_states()` |
+| `get_permission_status`                  | `(app: AppHandle) → PermissionStatus`；被動查詢，絕不觸發 OS 授權對話框 |
+| `ensure_input_monitors`                  | async；`(app: AppHandle) → Result<(), String>`；macOS 使用 `spawn_blocking` + 共用 `RECOVERY` lock |
+| `open_privacy_settings`                  | async；`(pane) → Result<(), String>`；macOS 允許 accessibility/inputMonitoring/microphone，Windows 僅 microphone |
 | `reset_hotkey_state`                     | `(state: State<HotkeyListenerState>) → ()`                             |
 | `set_hotkey_capture_active`              | `(active: bool, state: State<HotkeyListenerState>) → ()`（Windows：語音流程進行中時攔截 ESC） |
 | `start_hotkey_recording`                 | `(state) → ()`                                                         |
@@ -123,6 +126,10 @@ invoke('get_build_arch') → string
 - `ModifierFlag` = `'command' | 'control' | 'option' | 'shift' | 'fn'`
 - `TriggerMode` = `'hold' | 'toggle'`
 - 前端 invoke 時傳 `{ triggerKey, triggerMode }`（camelCase）
+- `PermissionState = 'granted' | 'denied' | 'notDetermined' | 'restricted' | 'unknown' | 'notApplicable'`
+- `PermissionStatus = { accessibility, inputMonitoring, microphone, monitorsReady }`
+- macOS `accessibility` 以 `AXIsProcessTrusted()` 被動查詢，`inputMonitoring` 以執行期 `CGPreflightListenEventAccess` lookup 查詢，`microphone` 透過 `AVCaptureDevice authorizationStatusForMediaType:`。Windows 麥克風會保守讀取裝置與使用者層 4 組 ConsentStore `Value`，任一明確 `Deny` 才回 `denied`；其餘回 `unknown`。
+- `monitorsReady` 代表熱鍵與鍵盤修正兩個原生 tap 均已啟動，不代表已實際收到按鍵事件。
 
 ### 2.3 音訊（10 個 · `plugins/audio_recorder.rs`）
 
@@ -165,9 +172,13 @@ invoke('restore_system_audio') → Result<(), String>
 
 ```ts
 invoke('start_quality_monitor')    → void
-invoke('start_correction_monitor') → void
+invoke('start_correction_monitor', {
+  sessionId: string,
+  sessionSequence: number,
+}) → Result<(), string>
 ```
-（Rust 端簽章為 `(app: AppHandle)`，由 Tauri 注入，呼叫端不傳。）
+（Rust 端簽章為 `(app: AppHandle)`，由 Tauri 注入，呼叫端不傳。`start_correction_monitor` 為 async command，先以 `spawn_blocking` 確保雙輸入監聽可用，再啟動修正 session。）
+`sessionSequence` 為前端單調序號；Rust 拒絕較舊序號，`correction-monitor:result` 會回傳同一 `sessionId`，避免延遲啟動的舊結果污染新一輪分析。
 
 ### 2.7 文字場讀取（4 個 · `plugins/text_field_reader.rs`）
 
@@ -306,7 +317,7 @@ invoke('read_text_file', { path: string })                  → Result<string, s
 
 > 熱鍵／監測類 payload 介面定義於 `src/types/events.ts`（後綴 `*Payload`）；音訊類（`WaveformPayload` / `AudioPreviewLevelPayload`）在 `src/types/audio.ts`；`theme:os-changed` 直接送字串，無介面。
 
-### 3.1 熱鍵類（8 個 · `plugins/hotkey_listener.rs`）
+### 3.1 熱鍵類（8 個 · `plugins/hotkey_listener.rs`；`hotkey:error` / `escape:pressed` 亦由 `permission_health.rs` 發送）
 
 | Event                          | 常量名                          | Payload                          |
 | ------------------------------ | ------------------------------- | -------------------------------- |
@@ -324,7 +335,7 @@ invoke('read_text_file', { path: string })                  → Result<string, s
 | Event                       | 常量名                              | Payload                            |
 | --------------------------- | ----------------------------------- | ---------------------------------- |
 | `quality-monitor:result`    | `QUALITY_MONITOR_RESULT`            | `QualityMonitorResultPayload`      |
-| `correction-monitor:result` | `CORRECTION_MONITOR_RESULT`         | `CorrectionMonitorResultPayload`   |
+| `correction-monitor:result` | `CORRECTION_MONITOR_RESULT`         | `{ sessionId, anyKeyPressed, enterPressed, idleTimeout }` |
 
 ### 3.3 音訊類（2 個 · `plugins/audio_recorder.rs`）
 

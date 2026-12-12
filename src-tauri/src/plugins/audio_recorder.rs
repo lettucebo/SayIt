@@ -85,17 +85,24 @@ impl AudioRecorderState {
         }
     }
 
-    pub fn shutdown(&self) {
+    pub fn cancel_recording_if_active(&self) -> bool {
         let mut guard = match self.recording.lock() {
-            Ok(g) => g,
-            Err(_) => return,
+            Ok(guard) => guard,
+            Err(_) => return false,
         };
-        if let Some(mut handle) = guard.take() {
-            handle.inner.should_stop.store(true, Ordering::SeqCst);
-            if let Some(thread) = handle.thread.take() {
-                let _ = thread.join();
-            }
+        let Some(mut handle) = guard.take() else {
+            return false;
+        };
+        handle.inner.should_stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = handle.thread.take() {
+            let _ = thread.join();
         }
+        log::info!("[audio-recorder] Active recording cancelled without encoding");
+        true
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.cancel_recording_if_active();
     }
 }
 
@@ -1076,6 +1083,28 @@ mod tests {
         let state = AudioRecorderState::new();
         assert!(state.recording.lock().unwrap().is_none());
         assert!(state.wav_buffer.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_cancel_recording_if_active_stops_without_encoding() {
+        let state = AudioRecorderState::new();
+        *state.wav_buffer.lock().unwrap() = Some(vec![1, 2, 3]);
+        let inner = Arc::new(RecordingInner {
+            samples: Mutex::new(vec![123, 456]),
+            should_stop: AtomicBool::new(false),
+        });
+        *state.recording.lock().unwrap() = Some(RecordingHandle {
+            inner: inner.clone(),
+            thread: None,
+            start_time: Instant::now(),
+            sample_rate: 16_000,
+        });
+
+        assert!(state.cancel_recording_if_active());
+        assert!(inner.should_stop.load(Ordering::SeqCst));
+        assert!(state.recording.lock().unwrap().is_none());
+        assert_eq!(*state.wav_buffer.lock().unwrap(), Some(vec![1, 2, 3]));
+        assert!(!state.cancel_recording_if_active());
     }
 
     #[test]

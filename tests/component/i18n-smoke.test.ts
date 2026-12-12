@@ -1,8 +1,12 @@
 import { mount } from "@vue/test-utils";
 import { describe, expect, it, vi } from "vitest";
 import { createI18n } from "vue-i18n";
+import { createPinia } from "pinia";
 import zhTW from "../../src/i18n/locales/zh-TW.json";
 import en from "../../src/i18n/locales/en.json";
+import zhCN from "../../src/i18n/locales/zh-CN.json";
+import ja from "../../src/i18n/locales/ja.json";
+import ko from "../../src/i18n/locales/ko.json";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn().mockResolvedValue(undefined),
@@ -20,7 +24,7 @@ describe("i18n smoke test", () => {
 
     const wrapper = mount(AccessibilityGuide, {
       props: { visible: true },
-      global: { plugins: [i18n] },
+      global: { plugins: [i18n, createPinia()] },
     });
 
     // 驗證 zh-TW 文字已正確渲染
@@ -38,5 +42,19 @@ describe("i18n smoke test", () => {
     const buttonListEn = wrapper.findAll("button");
     expect(buttonListEn[0].text()).toBe("Open System Settings");
     expect(buttonListEn[1].text()).toBe("Later");
+  });
+
+  it("[P0] 五語系均包含完整 permissionHealth 命名空間", () => {
+    const localeList = [zhTW, zhCN, en, ja, ko];
+    const referenceKeys = Object.keys(en.permissionHealth).sort();
+    for (const locale of localeList) {
+      expect(Object.keys(locale.permissionHealth).sort()).toEqual(referenceKeys);
+      expect(Object.keys(locale.permissionHealth.states).sort()).toEqual(
+        Object.keys(en.permissionHealth.states).sort(),
+      );
+      expect(Object.keys(locale.permissionHealth.rows).sort()).toEqual(
+        Object.keys(en.permissionHealth.rows).sort(),
+      );
+    }
   });
 });

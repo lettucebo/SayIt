@@ -1,5 +1,6 @@
 import { mount } from "@vue/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ref } from "vue";
 import i18n from "../../src/i18n";
 import DictionaryView from "../../src/views/DictionaryView.vue";
 import { createVocabularyEntry } from "../support/factories/vocabulary-factory";
@@ -9,6 +10,12 @@ vi.mock("../../src/lib/sentry", () => ({ captureError: vi.fn() }));
 
 let vocabState: Record<string, unknown>;
 let settingsState: Record<string, unknown>;
+let permissionStatus = ref<{
+  accessibility: string;
+  inputMonitoring: string;
+  microphone: string;
+  monitorsReady: boolean;
+} | null>(null);
 
 vi.mock("../../src/stores/useVocabularyStore", () => ({
   useVocabularyStore: () => vocabState,
@@ -16,6 +23,10 @@ vi.mock("../../src/stores/useVocabularyStore", () => ({
 
 vi.mock("../../src/stores/useSettingsStore", () => ({
   useSettingsStore: () => settingsState,
+}));
+
+vi.mock("../../src/composables/usePermissionHealth", () => ({
+  usePermissionHealth: () => ({ status: permissionStatus }),
 }));
 
 function makeVocab(entries: VocabularyEntry[]): Record<string, unknown> {
@@ -86,6 +97,7 @@ function ariaSortOf(
 beforeEach(() => {
   vocabState = makeVocab(sampleEntries());
   settingsState = { isSmartDictionaryEnabled: false };
+  permissionStatus.value = null;
 });
 
 describe("DictionaryView", () => {
@@ -184,5 +196,28 @@ describe("DictionaryView", () => {
     expect(wrapper.findAll("table")).toHaveLength(0);
     expect(wrapper.text()).toContain(i18n.global.t("dictionary.emptyState"));
     expect(wrapper.get('[data-testid="dictionary-list-feedback"]').text()).toBe("");
+  });
+
+  it("[P0] 顯示三種不同的權限警示橫幅", async () => {
+    permissionStatus.value = {
+      accessibility: "denied",
+      inputMonitoring: "denied",
+      microphone: "granted",
+      monitorsReady: false,
+    };
+    let wrapper = mountView();
+    expect(wrapper.find('[data-testid="dictionary-permission-warning-accessibility"]').attributes("role")).toBe("alert");
+    expect(wrapper.find('[data-testid="dictionary-permission-warning-input-monitoring"]').attributes("role")).toBe("alert");
+    expect(wrapper.find('[data-testid="dictionary-permission-warning-monitors"]').exists()).toBe(false);
+    wrapper.unmount();
+
+    permissionStatus.value = {
+      accessibility: "granted",
+      inputMonitoring: "granted",
+      microphone: "granted",
+      monitorsReady: false,
+    };
+    wrapper = mountView();
+    expect(wrapper.find('[data-testid="dictionary-permission-warning-monitors"]').attributes("role")).toBe("alert");
   });
 });

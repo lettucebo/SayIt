@@ -97,6 +97,7 @@ export interface QualityMonitorResultPayload {
 }
 
 export interface CorrectionMonitorResultPayload {
+  sessionId: string;
   anyKeyPressed: boolean;
   enterPressed: boolean;
   idleTimeout: boolean;

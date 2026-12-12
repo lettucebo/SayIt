@@ -101,17 +101,21 @@ SayIt 採典型 **Tauri 雙向 IPC 模式**，沒有外部 message broker，所�
 | `request_app_restart`          | `lib.rs`      | `main-window.ts`（自動更新後）                        | 自行 spawn 新 process（見 §6.1） |
 | `get_hud_target_position`      | `lib.rs`      | NotchHud（多螢幕追蹤）                                | 取得 HUD 應定位的 logical 座標    |
 
-### 3.2 熱鍵（10 個）
+### 3.2 熱鍵與權限健康
 
 | Command                                  | 來源                                                  |
 | ---------------------------------------- | ----------------------------------------------------- |
 | `update_hotkey_config`                   | `useSettingsStore`                                    |
-| `check_accessibility_permission_command` | `AccessibilityGuide.vue`                              |
-| `open_accessibility_settings`            | `AccessibilityGuide.vue`                              |
-| `reinitialize_hotkey_listener`           | `AccessibilityGuide.vue`                              |
+| `check_accessibility_permission_command` | 向下相容查詢                                          |
+| `open_accessibility_settings`            | 向下相容設定捷徑                                      |
+| `get_permission_status`                  | `usePermissionStatusStore`、`useVoiceFlowStore`       |
+| `ensure_input_monitors`                  | `usePermissionStatusStore`                            |
+| `open_privacy_settings`                  | `AccessibilityGuide.vue`、`PermissionHealthCard`     |
+| `reinitialize_hotkey_listener`           | 向下相容設定重試                                      |
 | `reset_hotkey_state`                     | `useVoiceFlowStore`                                   |
 | `start_hotkey_recording`                 | `SettingsView`                                        |
 | `cancel_hotkey_recording`                | `SettingsView`                                        |
+| `start_correction_monitor`               | `useVoiceFlowStore`（附 sessionId/sessionSequence）   |
 
 ### 3.3 音訊（11 個）
 
