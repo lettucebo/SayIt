@@ -11,6 +11,10 @@ export interface TauriMockOptions {
   storeValues?: Record<string, unknown>;
   storeGetError?: string;
   buildArch?: string;
+  sqlSelectRows?: Array<{
+    queryIncludes: string;
+    rows: unknown[];
+  }>;
   httpResponses?: Array<{
     status?: number;
     statusText?: string;
@@ -47,6 +51,10 @@ export async function installTauriMock(
       buildArch: string;
       schemaVersion: number;
       tableList: string[];
+      sqlSelectRows: Array<{
+        queryIncludes: string;
+        rows: unknown[];
+      }>;
       httpResponses: Array<{
         status?: number;
         statusText?: string;
@@ -88,6 +96,10 @@ export async function installTauriMock(
       let nextHttpRid = 0;
 
       const selectRows = (query: string, values: unknown[]): unknown[] => {
+        const configuredResult = init.sqlSelectRows.find((entry) =>
+          query.includes(entry.queryIncludes),
+        );
+        if (configuredResult) return configuredResult.rows;
         if (query.includes("SELECT version FROM schema_version")) {
           return [{ version: init.schemaVersion }];
         }
@@ -328,6 +340,7 @@ export async function installTauriMock(
               : process.arch),
       schemaVersion: MOCKED_SCHEMA_VERSION,
       tableList: [...MOCKED_TABLE_SET],
+      sqlSelectRows: options.sqlSelectRows ?? [],
       httpResponses: options.httpResponses ?? [],
     },
   );

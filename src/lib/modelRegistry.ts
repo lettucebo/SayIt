@@ -638,9 +638,8 @@ export const DECOMMISSIONED_MODEL_MAP: Record<string, string> = {
 export const LLM_MODEL_LIST: LlmModelConfig[] = [
   // ── Groq（免費）──
   {
-    // 預設模型。刻意選 preview 的 qwen 而非 production 的 gpt-oss-120b：
-    // 免費層 token 額度 2M/日是後者的 10 倍，而聽寫工具每次整理都要送出
-    // 逐字稿＋prompt，TPD 通常比 RPD 先觸頂。
+    // 預設模型維持 qwen3.8，保留既有使用者的多語整理風格並延續 qwen3.6 的遷移鏈。
+    // 三個 Groq 通用模型目前公開的免費層 TPD 都是 200K，不再以 token 額度區分。
     // 代價是 Groq 明言 preview 模型「may be discontinued at short notice」
     // （qwen3.6 正是這樣消失的，連棄用頁都沒列）。因此本模型一旦下架，
     // 必須同步更新此處與 DECOMMISSIONED_MODEL_MAP，否則所有未主動選擇
@@ -648,28 +647,28 @@ export const LLM_MODEL_LIST: LlmModelConfig[] = [
     id: "qwen/qwen3.8-27b",
     providerId: "groq",
     displayName: "Qwen3.8 27B (Preview)",
-    badgeKey: "settings.modelBadge.highTokenQuota",
+    badgeKey: "settings.modelBadge.default",
     descriptionKey: "settings.model.llmDescription.qwen38",
     speedTps: 450,
     inputCostPerMillion: 0.8,
     outputCostPerMillion: 4.0,
     freeQuotaRpd: 1_000,
-    freeQuotaTpd: 2_000_000,
+    freeQuotaTpd: 200_000,
     isDefault: true,
   },
   {
     id: "openai/gpt-oss-120b",
     providerId: "groq",
     displayName: "GPT OSS 120B",
-    // badge 是「正式版」而非「成本高」：本模型 $0.15/$0.60 是全 registry 第二便宜
+    // badge 是「正式版」而非「成本高」：本模型 $0.33/$0.71 是全 registry 第二便宜
     // （僅次於 20B），且 Groq 三個模型都有免費額度，成本不是這裡的區分軸。
     // 真正的差異是預設的 qwen 為 preview（可能無預警下架），本模型是正式版，
     // 亦是 Groq 歷次棄用公告一貫的建議遷移目標。
     badgeKey: "settings.modelBadge.stableProduction",
     descriptionKey: "settings.model.llmDescription.oss120b",
     speedTps: 500,
-    inputCostPerMillion: 0.15,
-    outputCostPerMillion: 0.6,
+    inputCostPerMillion: 0.33,
+    outputCostPerMillion: 0.71,
     freeQuotaRpd: 1_000,
     freeQuotaTpd: 200_000,
     isDefault: false,
@@ -681,8 +680,8 @@ export const LLM_MODEL_LIST: LlmModelConfig[] = [
     badgeKey: "settings.modelBadge.fastCheap",
     descriptionKey: "settings.model.llmDescription.oss20b",
     speedTps: 1_000,
-    inputCostPerMillion: 0.075,
-    outputCostPerMillion: 0.3,
+    inputCostPerMillion: 0.17,
+    outputCostPerMillion: 0.36,
     freeQuotaRpd: 1_000,
     freeQuotaTpd: 200_000,
     isDefault: false,

@@ -3431,7 +3431,7 @@ onBeforeUnmount(() => {
                   :model-value="settingsStore.selectedLlmModelId"
                   @update:model-value="handleLlmModelChange($event as LlmModelId)"
                 >
-                  <SelectTrigger id="llm-model" class="w-full">
+                  <SelectTrigger id="llm-model" data-testid="llm-model-select" class="w-full">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -3439,6 +3439,7 @@ onBeforeUnmount(() => {
                       v-for="model in providerModelList"
                       :key="model.id"
                       :value="model.id"
+                      :data-testid="`llm-model-option-${model.id}`"
                     >
                       {{ model.displayName }}
                       <template #extra>
@@ -3447,7 +3448,7 @@ onBeforeUnmount(() => {
                     </SelectItem>
                   </SelectContent>
                 </Select>
-                <p class="text-xs text-muted-foreground">{{ llmModelDescription }}</p>
+                <p data-testid="llm-model-description" class="text-xs text-muted-foreground">{{ llmModelDescription }}</p>
               </div>
             </template>
           </CardContent>

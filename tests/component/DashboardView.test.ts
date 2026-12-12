@@ -271,11 +271,11 @@ describe("DashboardView 額度卡片", () => {
     });
     historyState = makeHistory({
       llmRequestCount: 13,
-      llmTotalTokens: 1_900_000,
+      llmTotalTokens: 280_000,
       llmUsageByModel: {
         "qwen/qwen3.6-27b": {
           requestCount: 10,
-          totalTokens: 1_800_000,
+          totalTokens: 180_000,
         },
         "qwen/qwen3.8-27b": {
           requestCount: 3,
@@ -285,8 +285,9 @@ describe("DashboardView 額度卡片", () => {
     });
     const text = mountDashboard(true).text();
 
+    expect(text).toContain("50%");
     expect(text).toMatch(/LLM 3\/1,?000 次/);
-    expect(text).toMatch(/LLM 100,?000\/2,?000,?000 tokens/);
+    expect(text).toMatch(/LLM 100,?000\/200,?000 tokens/);
     expect(text).not.toMatch(/LLM 13\/1,?000 次/);
   });
 

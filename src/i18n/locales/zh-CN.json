@@ -136,7 +136,7 @@
         "flash": "最新旗舰、多模态理解最强，但免费额度极少（约 20 次/日、5 次/分），适合少量但要求最准的场合"
       },
       "llmDescription": {
-        "qwen38": "免费层每日 1,000 次、200 万 tokens（token 额度是其他 Groq 模型的 10 倍）；速度稍慢。Groq preview 模型，可能无预警下架",
+        "qwen38": "多语整理表现佳，速度稍慢。免费层每日 1,000 次、20 万 tokens；Groq preview 模型，可能无预警下架",
         "oss120b": "开源大模型，输出较稳定；比 20B 慢但品质更好。免费层每日 1,000 次、20 万 tokens",
         "oss20b": "最快、最省，适合短句与简单整理。免费层每日 1,000 次、20 万 tokens",
         "gemini36Flash": "最新旗舰 Flash，复杂语句理解最强；免费层约 20 次/日",
@@ -169,7 +169,7 @@
     "modelBadge": {
       "accurate": "准确度优先",
       "highQuota": "免费额度最高",
-      "highTokenQuota": "Token 额度最高",
+      "default": "默认",
       "stableProduction": "稳定 · 正式版",
       "fastCheap": "最快 · 最便宜",
       "smartestSlow": "最聪明 · 较慢",
