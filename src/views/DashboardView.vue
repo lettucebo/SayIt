@@ -324,7 +324,7 @@ onBeforeUnmount(() => {
       <TooltipProvider>
         <Tooltip>
           <TooltipTrigger as-child>
-            <Card class="cursor-default">
+            <Card data-testid="dashboard-quota-card" class="cursor-default">
               <CardHeader class="pb-2">
                 <div class="flex items-center justify-between gap-2">
                   <CardDescription>{{ hasFreeQuota ? $t("dashboard.dailyQuota") : $t("dashboard.dailyUsage") }}</CardDescription>
@@ -389,7 +389,7 @@ onBeforeUnmount(() => {
               </CardContent>
             </Card>
           </TooltipTrigger>
-          <TooltipContent class="w-72 p-3 bg-card text-card-foreground border border-border" side="bottom" :side-offset="6" hide-arrow>
+          <TooltipContent data-testid="dashboard-quota-tooltip" class="w-72 p-3 bg-card text-card-foreground border border-border" side="bottom" :side-offset="6" hide-arrow>
             <p class="text-xs font-medium mb-2">{{ hasFreeQuota ? $t("dashboard.dailyQuotaDetail") : $t("dashboard.dailyUsage") }}</p>
             <div v-if="hasFreeQuota" class="space-y-2">
               <div v-for="(dim, idx) in quotaDimensionList" :key="idx">

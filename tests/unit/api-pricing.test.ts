@@ -75,6 +75,16 @@ describe("apiPricing.ts", () => {
       expect(cost).toBeCloseTo(0.0006, 6);
     });
 
+    it("[P0] GPT OSS 120B 使用更新後的官方費用上限", () => {
+      const cost = calculateChatCostCeiling(1_000_000, "openai/gpt-oss-120b");
+      expect(cost).toBeCloseTo(0.71, 6);
+    });
+
+    it("[P0] GPT OSS 20B 使用更新後的官方費用上限", () => {
+      const cost = calculateChatCostCeiling(1_000_000, "openai/gpt-oss-20b");
+      expect(cost).toBeCloseTo(0.36, 6);
+    });
+
     it("[P1] 未知 model id 的 fallback 上限 ≥ registry 內任何模型（保證不低估）", () => {
       // 不變量守衛：加入更貴的模型（如 Gemini 3.1 Pro $12/M）後，
       // apiPricing.ts 的 fallback 天花板須同步 ≥ 最貴模型，否則遺留死 id 會被低估。

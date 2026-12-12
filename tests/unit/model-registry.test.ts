@@ -344,9 +344,9 @@ describe("modelRegistry — 模型遷移", () => {
     });
 
     // 刻意不斷言「預設不得為 preview」：現行預設 qwen3.8 即為 preview，
-    // 是為了 2M/日的 token 額度（production 的 gpt-oss-120b 只有 200K）
-    // 而接受的取捨。上面兩條守衛仍能擋住真正的失效——把模型加進下架表
-    // 卻忘了換預設——那正是 qwen3.6 事件的形狀。
+    // 這是維持既有模型族與遷移行為的產品決策，不再依賴已消失的額度差異。
+    // 上面兩條守衛仍能擋住真正的失效——把模型加進下架表卻忘了換預設——
+    // 那正是 qwen3.6 事件的形狀。
 
     it("[P0] 每個 map value 是存活模型或另一個 map key（結構不變量，抓 typo）", () => {
       for (const [key, value] of Object.entries(DECOMMISSIONED_MODEL_MAP)) {
@@ -391,12 +391,39 @@ describe("modelRegistry — 模型遷移", () => {
       const config = findLlmModelConfig("qwen/qwen3.8-27b");
       expect(config).toMatchObject({
         providerId: "groq",
+        badgeKey: "settings.modelBadge.default",
         inputCostPerMillion: 0.8,
         outputCostPerMillion: 4,
         freeQuotaRpd: 1_000,
-        freeQuotaTpd: 2_000_000,
+        freeQuotaTpd: 200_000,
         isDefault: true,
       });
+    });
+
+    it("[P0] GPT OSS 模型使用 Groq 官方目前單價與額度", () => {
+      expect(findLlmModelConfig("openai/gpt-oss-120b")).toMatchObject({
+        providerId: "groq",
+        inputCostPerMillion: 0.33,
+        outputCostPerMillion: 0.71,
+        freeQuotaRpd: 1_000,
+        freeQuotaTpd: 200_000,
+      });
+      expect(findLlmModelConfig("openai/gpt-oss-20b")).toMatchObject({
+        providerId: "groq",
+        inputCostPerMillion: 0.17,
+        outputCostPerMillion: 0.36,
+        freeQuotaRpd: 1_000,
+        freeQuotaTpd: 200_000,
+      });
+    });
+
+    it("[P0] 五語系不得殘留已失真的高 token 額度 badge", () => {
+      for (const [localeName, messages] of LOCALE_ENTRIES) {
+        expect(
+          resolveKey(messages, "settings.modelBadge.highTokenQuota"),
+          `${localeName} 仍保留已失真的 highTokenQuota`,
+        ).toBeUndefined();
+      }
     });
   });
 

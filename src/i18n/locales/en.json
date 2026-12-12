@@ -136,7 +136,7 @@
         "flash": "Latest flagship with the strongest multimodal understanding, but a very small free quota (~20/day, 5/min). Use it sparingly when accuracy matters most"
       },
       "llmDescription": {
-        "qwen38": "Free tier: 1,000 requests and 2M tokens per day (10× the token quota of other Groq models), but slightly slower. Groq preview model that can be withdrawn without notice",
+        "qwen38": "Strong multilingual cleanup, slightly slower. Free tier: 1,000 requests and 200K tokens per day; Groq preview model that can be withdrawn without notice",
         "oss120b": "Open-weight large model with steadier output; slower than 20B but better quality. Free tier: 1,000 requests and 200K tokens per day",
         "oss20b": "Fastest and cheapest, good for short sentences and light clean-up. Free tier: 1,000 requests and 200K tokens per day",
         "gemini36Flash": "Latest flagship Flash with the strongest understanding of complex sentences; free tier ~20/day",
@@ -169,7 +169,7 @@
     "modelBadge": {
       "accurate": "Accuracy first",
       "highQuota": "Highest free quota",
-      "highTokenQuota": "Highest token quota",
+      "default": "Default",
       "stableProduction": "Stable · Production",
       "fastCheap": "Fastest · Cheapest",
       "smartestSlow": "Smartest · Slower",
