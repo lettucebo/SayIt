@@ -879,7 +879,15 @@ pub(super) fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, A
         sample_format: hound::SampleFormat::Int,
     };
 
-    let mut buffer = Cursor::new(Vec::with_capacity(samples.len() * 2 + 44));
+    let capacity = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(44))
+        .ok_or_else(|| AudioRecorderError::WavEncode("WAV buffer size overflow".to_string()))?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(capacity)
+        .map_err(|e| AudioRecorderError::WavEncode(format!("WAV buffer allocation failed: {e}")))?;
+    let mut buffer = Cursor::new(raw);
     {
         let mut writer = hound::WavWriter::new(&mut buffer, spec)
             .map_err(|e| AudioRecorderError::WavEncode(e.to_string()))?;
