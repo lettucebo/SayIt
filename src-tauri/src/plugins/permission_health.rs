@@ -9,39 +9,22 @@ pub mod lifecycle {
     #![allow(dead_code)]
 
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+    use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
     use std::sync::Condvar;
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     const DRAIN_TIMEOUT: Duration = Duration::from_millis(400);
     const PUBLISH_TIMEOUT: Duration = Duration::from_secs(2);
     type ReadyResult = Result<(), String>;
     type ReadySender = Arc<Mutex<Option<SyncSender<ReadyResult>>>>;
 
-    fn send_ready_result(
-        sender: &SyncSender<ReadyResult>,
-        result: ReadyResult,
-        timeout: Duration,
-    ) -> Result<(), ReadyResult> {
-        let deadline = Instant::now() + timeout;
-        let mut pending = Some(result);
-        loop {
-            match sender.try_send(pending.take().unwrap()) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Disconnected(value)) => return Err(value),
-                Err(TrySendError::Full(value)) => pending = Some(value),
-            }
-            if Instant::now() >= deadline {
-                return Err(pending.take().unwrap());
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     pub trait StopHandle: Clone + Send + 'static {
         fn stop(&self);
         fn wait_stopped(&self, timeout: Duration) -> bool;
+        fn is_alive(&self) -> bool {
+            true
+        }
     }
 
     struct SlotState<H> {
@@ -121,7 +104,19 @@ pub mod lifecycle {
         pub fn ready(&self) -> bool {
             self.state
                 .lock()
-                .map(|state| state.handle.is_some())
+                .map(|state| state.handle.as_ref().is_some_and(StopHandle::is_alive))
+                .unwrap_or(false)
+        }
+
+        pub fn has_unhealthy_handle(&self) -> bool {
+            self.state
+                .lock()
+                .map(|state| {
+                    state
+                        .handle
+                        .as_ref()
+                        .is_some_and(|handle| !handle.is_alive())
+                })
                 .unwrap_or(false)
         }
 
@@ -168,6 +163,7 @@ pub mod lifecycle {
                 Ready,
                 WaitDrain(H, u64),
                 WaitStart(StartControl, u64),
+                StopUnhealthy(H, u64),
                 Start(Ticket<H>, Receiver<Result<(), String>>),
             }
 
@@ -176,8 +172,15 @@ pub mod lifecycle {
                     .state
                     .lock()
                     .map_err(|_| "按鍵監聽狀態鎖定失敗".to_string())?;
-                if state.handle.is_some() {
-                    Next::Ready
+                if let Some(handle) = state.handle.clone() {
+                    if handle.is_alive() {
+                        Next::Ready
+                    } else {
+                        state.handle = None;
+                        state.generation = state.generation.wrapping_add(1);
+                        state.draining = Some(handle.clone());
+                        Next::StopUnhealthy(handle, state.generation)
+                    }
                 } else if let Some(old) = state.draining.clone() {
                     Next::WaitDrain(old, state.generation)
                 } else if let Some(starting) = state.starting.clone() {
@@ -222,12 +225,26 @@ pub mod lifecycle {
                     }
                     self.ensure_with_publish_timeout(start, publish_timeout)
                 }
+                Next::StopUnhealthy(old, generation) => {
+                    old.stop();
+                    if !old.wait_stopped(DRAIN_TIMEOUT) {
+                        return Err("舊按鍵監聽尚未停止".to_string());
+                    }
+                    if let Ok(mut state) = self.state.lock() {
+                        if state.generation == generation {
+                            state.draining = None;
+                        }
+                    }
+                    self.ensure_with_publish_timeout(start, publish_timeout)
+                }
                 Next::Start(ticket, receiver) => {
                     if let Err(error) = start(ticket.clone()) {
                         ticket.fail_before_worker(error.clone());
                         return Err(error);
                     }
-                    receiver.recv_timeout(publish_timeout).map_err(|_| {
+                    let result = receiver.recv_timeout(publish_timeout);
+                    drop(receiver);
+                    result.map_err(|_| {
                         ticket.timeout();
                         "按鍵監聽啟動逾時".to_string()
                     })?
@@ -286,26 +303,25 @@ pub mod lifecycle {
         }
 
         pub fn publish(&self, handle: H) -> Result<(), String> {
-            let sender = {
-                let mut state = self
-                    .slot
-                    .state
-                    .lock()
-                    .map_err(|_| "按鍵監聽狀態鎖定失敗".to_string())?;
-                if state.generation != self.generation {
-                    return Err("按鍵監聽啟動已過期".to_string());
-                }
-                state.handle = Some(handle);
-                state.starting = None;
-                self.ready
-                    .lock()
-                    .map_err(|_| "按鍵監聽啟動通知鎖定失敗".to_string())?
-                    .take()
-            };
-            if let Some(sender) = sender {
-                send_ready_result(&sender, Ok(()), PUBLISH_TIMEOUT)
-                    .map_err(|_| "按鍵監聽啟動等待者已離開".to_string())?;
+            let mut state = self
+                .slot
+                .state
+                .lock()
+                .map_err(|_| "按鍵監聽狀態鎖定失敗".to_string())?;
+            if state.generation != self.generation {
+                return Err("按鍵監聽啟動已過期".to_string());
             }
+            let sender = self
+                .ready
+                .lock()
+                .map_err(|_| "按鍵監聽啟動通知鎖定失敗".to_string())?
+                .take()
+                .ok_or_else(|| "按鍵監聽啟動等待者已離開".to_string())?;
+            sender
+                .send(Ok(()))
+                .map_err(|_| "按鍵監聽啟動等待者已離開".to_string())?;
+            state.handle = Some(handle);
+            state.starting = None;
             Ok(())
         }
 
@@ -373,6 +389,11 @@ pub mod lifecycle {
             }
         }
 
+        pub fn disable_after(&self, before_disable: impl FnOnce()) {
+            before_disable();
+            self.disabled();
+        }
+
         pub fn finish(&self) {
             if let Ok(mut state) = self.slot.state.lock() {
                 if state.generation == self.generation {
@@ -385,7 +406,7 @@ pub mod lifecycle {
         fn notify(&self, result: Result<(), String>) {
             if let Ok(mut ready) = self.ready.lock() {
                 if let Some(sender) = ready.take() {
-                    let _ = send_ready_result(&sender, result, PUBLISH_TIMEOUT);
+                    let _ = sender.send(result);
                 }
             }
         }
@@ -528,6 +549,132 @@ pub mod lifecycle {
             );
             assert!(second.is_err());
             assert!(!started.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn stop_before_publish_never_reports_success_or_leaves_handle() {
+            let slot: Slot<FakeHandle> = Slot::new();
+            let ensure_slot = slot.clone();
+            let (ticket_tx, ticket_rx) = std::sync::mpsc::channel();
+            let ensure_thread = thread::spawn(move || {
+                ensure_slot.ensure_with_publish_timeout(
+                    |ticket| {
+                        ticket_tx.send(ticket).unwrap();
+                        Ok(())
+                    },
+                    Duration::from_millis(20),
+                )
+            });
+            let ticket = ticket_rx.recv().unwrap();
+
+            slot.stop();
+            assert!(ticket
+                .publish(FakeHandle {
+                    stopped: Arc::new(AtomicBool::new(false)),
+                    exits: Arc::new(AtomicBool::new(true)),
+                })
+                .is_err());
+
+            assert!(ensure_thread.join().unwrap().is_err());
+            assert!(!slot.ready());
+        }
+
+        #[test]
+        fn unhealthy_handle_is_drained_before_starting_replacement() {
+            #[derive(Clone)]
+            struct LivenessHandle {
+                stopped: Arc<AtomicBool>,
+                alive: Arc<AtomicBool>,
+            }
+
+            impl StopHandle for LivenessHandle {
+                fn stop(&self) {
+                    self.stopped.store(true, Ordering::SeqCst);
+                    self.alive.store(false, Ordering::SeqCst);
+                }
+
+                fn wait_stopped(&self, _timeout: Duration) -> bool {
+                    self.stopped.load(Ordering::SeqCst)
+                }
+
+                fn is_alive(&self) -> bool {
+                    self.alive.load(Ordering::SeqCst)
+                }
+            }
+
+            let slot = Slot::new();
+            let dead = LivenessHandle {
+                stopped: Arc::new(AtomicBool::new(false)),
+                alive: Arc::new(AtomicBool::new(false)),
+            };
+            slot.ensure(|ticket| {
+                let old = dead.clone();
+                thread::spawn(move || ticket.publish(old).unwrap());
+                Ok(())
+            })
+            .unwrap();
+            assert!(!slot.ready());
+
+            slot.ensure(|ticket| {
+                thread::spawn(move || {
+                    ticket
+                        .publish(LivenessHandle {
+                            stopped: Arc::new(AtomicBool::new(false)),
+                            alive: Arc::new(AtomicBool::new(true)),
+                        })
+                        .unwrap();
+                });
+                Ok(())
+            })
+            .unwrap();
+            assert!(dead.stopped.load(Ordering::SeqCst));
+            assert!(slot.ready());
+        }
+
+        #[test]
+        fn tap_loss_activity_is_captured_before_handle_is_stopped() {
+            #[derive(Clone)]
+            struct OrderedHandle {
+                events: Arc<Mutex<Vec<&'static str>>>,
+            }
+
+            impl StopHandle for OrderedHandle {
+                fn stop(&self) {
+                    self.events.lock().unwrap().push("stop");
+                }
+
+                fn wait_stopped(&self, _timeout: Duration) -> bool {
+                    true
+                }
+            }
+
+            let slot = Slot::new();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let ticket_holder = Arc::new(Mutex::new(None));
+            let holder = ticket_holder.clone();
+            slot.ensure(move |ticket| {
+                *holder.lock().unwrap() = Some(ticket.clone());
+                thread::spawn(move || {
+                    ticket
+                        .publish(OrderedHandle {
+                            events: events.clone(),
+                        })
+                        .unwrap();
+                });
+                Ok(())
+            })
+            .unwrap();
+            let ticket = ticket_holder.lock().unwrap().take().unwrap();
+            let event_list = {
+                let state = slot.state.lock().unwrap();
+                match &state.handle {
+                    Some(handle) => handle.events.clone(),
+                    None => panic!("handle was not published"),
+                }
+            };
+
+            ticket.disable_after(|| event_list.lock().unwrap().push("snapshot"));
+            assert_eq!(*event_list.lock().unwrap(), ["snapshot", "stop"]);
         }
 
         #[test]
@@ -683,6 +830,7 @@ mod macos_impl {
             user_info: *const std::ffi::c_void,
         ) -> core_foundation::mach_port::CFMachPortRef;
         fn CGEventTapEnable(tap: core_foundation::mach_port::CFMachPortRef, enable: bool);
+        fn CGEventTapIsEnabled(tap: core_foundation::mach_port::CFMachPortRef) -> bool;
         fn CGEventGetIntegerValueField(event: CGEventRef, field: CGEventField) -> i64;
         fn CGEventGetFlags(event: CGEventRef) -> CGEventFlags;
     }
@@ -759,6 +907,14 @@ mod macos_impl {
             }
         }
 
+        pub fn is_alive(&self) -> bool {
+            use core_foundation::mach_port::CFMachPortIsValid;
+            unsafe {
+                CFMachPortIsValid(self.mach_port.as_concrete_TypeRef()) != 0
+                    && CGEventTapIsEnabled(self.mach_port.as_concrete_TypeRef())
+            }
+        }
+
         pub fn invalidate(&self) {
             use core_foundation::mach_port::CFMachPortInvalidate;
             unsafe {
@@ -780,6 +936,37 @@ mod macos_impl {
         cancelled: Arc<AtomicBool>,
         exited: Arc<(Mutex<bool>, Condvar)>,
         run_loop: CFRunLoop,
+        tap_port: Arc<NativeTapPort>,
+    }
+
+    struct NativeTapPort {
+        port: core_foundation::mach_port::CFMachPortRef,
+    }
+
+    unsafe impl Send for NativeTapPort {}
+    unsafe impl Sync for NativeTapPort {}
+
+    impl NativeTapPort {
+        fn retain(port: &CFMachPort) -> Self {
+            let port = port.as_concrete_TypeRef();
+            unsafe {
+                core_foundation::base::CFRetain(port.cast());
+            }
+            Self { port }
+        }
+
+        fn is_alive(&self) -> bool {
+            use core_foundation::mach_port::CFMachPortIsValid;
+            unsafe { CFMachPortIsValid(self.port) != 0 && CGEventTapIsEnabled(self.port) }
+        }
+    }
+
+    impl Drop for NativeTapPort {
+        fn drop(&mut self) {
+            unsafe {
+                core_foundation::base::CFRelease(self.port.cast());
+            }
+        }
     }
 
     impl RunLoopStopper {
@@ -787,11 +974,13 @@ mod macos_impl {
             cancelled: Arc<AtomicBool>,
             exited: Arc<(Mutex<bool>, Condvar)>,
             run_loop: CFRunLoop,
+            tap_port: &CFMachPort,
         ) -> Self {
             Self {
                 cancelled,
                 exited,
                 run_loop,
+                tap_port: Arc::new(NativeTapPort::retain(tap_port)),
             }
         }
     }
@@ -813,6 +1002,10 @@ mod macos_impl {
             wake.wait_timeout(exited, timeout)
                 .map(|(exited, _)| *exited)
                 .unwrap_or(false)
+        }
+
+        fn is_alive(&self) -> bool {
+            !self.cancelled.load(Ordering::Acquire) && self.tap_port.is_alive()
         }
     }
 
@@ -915,9 +1108,10 @@ mod macos_impl {
                     app.try_state::<hotkey_listener::HotkeyListenerState>(),
                     app.try_state::<keyboard_monitor::KeyboardMonitorState>(),
                 ) {
+                    super::handle_hotkey_tap_lost(&app);
                     hotkey.stop_tap();
                     keyboard.stop_tap();
-                    super::handle_hotkey_tap_lost(&app);
+                    super::wake_watchdog();
                 }
             } else if let Err(error) = super::ensure_input_monitors_blocking(app.clone()) {
                 log::warn!("[permission-health] Monitor recovery failed: {error}");
@@ -998,7 +1192,6 @@ pub(crate) fn handle_hotkey_tap_lost<R: Runtime>(app: &AppHandle<R>) {
     if was_pressed || was_voice_active || had_recording {
         let _ = tauri::Emitter::emit(app, "escape:pressed", ());
     }
-    wake_watchdog();
 }
 
 #[tauri::command]
@@ -1010,6 +1203,7 @@ pub fn get_permission_status<R: Runtime>(app: AppHandle<R>) -> PermissionStatus 
         let microphone = microphone_permission_state();
 
         if accessibility == PermissionState::Denied {
+            handle_hotkey_tap_lost(&app);
             if let Some(hotkey) =
                 app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
             {
@@ -1020,7 +1214,7 @@ pub fn get_permission_status<R: Runtime>(app: AppHandle<R>) -> PermissionStatus 
             {
                 keyboard.stop_tap();
             }
-            handle_hotkey_tap_lost(&app);
+            wake_watchdog();
         }
 
         PermissionStatus {
@@ -1077,7 +1271,11 @@ pub(crate) fn ensure_input_monitors_blocking<R: Runtime>(app: AppHandle<R>) -> R
         let keyboard = app.state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>();
 
         if !hotkey.tap_ready() {
-            hotkey.prepare_tap_recovery();
+            if hotkey.has_unhealthy_tap() {
+                handle_hotkey_tap_lost(&app);
+            } else {
+                hotkey.prepare_tap_recovery();
+            }
         }
 
         lifecycle::ensure_pair(
@@ -1122,12 +1320,7 @@ fn input_monitoring_permission_state() -> PermissionState {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     }
 
-    let symbol = unsafe {
-        dlsym(
-            RTLD_DEFAULT,
-            b"CGPreflightListenEventAccess\0".as_ptr().cast(),
-        )
-    };
+    let symbol = unsafe { dlsym(RTLD_DEFAULT, c"CGPreflightListenEventAccess".as_ptr()) };
     if symbol.is_null() {
         return PermissionState::NotApplicable;
     }
@@ -1157,7 +1350,7 @@ fn microphone_permission_state() -> PermissionState {
         };
         let audio_media_type: *mut Object = msg_send![
             string_class,
-            stringWithUTF8String: b"soun\0".as_ptr()
+            stringWithUTF8String: c"soun".as_ptr()
         ];
         let status: isize =
             msg_send![device_class, authorizationStatusForMediaType: audio_media_type];
@@ -1206,13 +1399,19 @@ fn windows_microphone_permission() -> PermissionState {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_microphone_registry_flags() -> windows::Win32::System::Registry::REG_ROUTINE_FLAGS {
+    use windows::Win32::System::Registry::{RRF_NOEXPAND, RRF_RT_REG_SZ};
+    RRF_RT_REG_SZ | RRF_NOEXPAND
+}
+
+#[cfg(target_os = "windows")]
 fn read_windows_registry_string(
     root: windows::Win32::System::Registry::HKEY,
     subkey: windows::core::PCWSTR,
 ) -> Option<String> {
     use windows::core::w;
     use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    use windows::Win32::System::Registry::RegGetValueW;
 
     let mut data = vec![0_u16; 128];
     let mut byte_count = (data.len() * std::mem::size_of::<u16>()) as u32;
@@ -1221,7 +1420,7 @@ fn read_windows_registry_string(
             root,
             subkey,
             w!("Value"),
-            RRF_RT_REG_SZ,
+            windows_microphone_registry_flags(),
             None,
             Some(data.as_mut_ptr().cast()),
             Some(&mut byte_count),
@@ -1235,6 +1434,7 @@ fn read_windows_registry_string(
     Some(value.trim_end_matches('\0').to_string())
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn windows_microphone_permission_from_values(values: &[Option<String>]) -> PermissionState {
     if values
         .iter()
@@ -1344,6 +1544,27 @@ mod tests {
                 PermissionState::Denied
             );
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_registry_filter_rejects_non_reg_sz_without_expansion() {
+        use windows::Win32::System::Registry::{RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+
+        let flags = windows_microphone_registry_flags();
+        assert!(flags.contains(RRF_RT_REG_SZ));
+        assert!(flags.contains(RRF_NOEXPAND));
+        assert!(!flags.contains(RRF_RT_REG_EXPAND_SZ));
+
+        assert_eq!(
+            windows_microphone_permission_from_values(&[
+                None,
+                Some("Allow".to_string()),
+                Some("Allow".to_string()),
+                Some("Allow".to_string()),
+            ]),
+            PermissionState::Unknown
+        );
     }
 
     #[test]

@@ -23,7 +23,6 @@ export const usePermissionStatusStore = defineStore(
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let queryPromise: Promise<PermissionStatus> | null = null;
     let recoveryPromise: Promise<boolean> | null = null;
-    let previousPermissionSignature = "";
 
     const requiresBackgroundPolling = computed(() => {
       const current = status.value;
@@ -42,18 +41,9 @@ export const usePermissionStatusStore = defineStore(
     }
 
     function applyStatus(next: PermissionStatus): PermissionStatus {
-      const signature = [
-        next.accessibility,
-        next.inputMonitoring,
-        next.microphone,
-      ].join(":");
-      if (
-        previousPermissionSignature !== "" &&
-        signature !== previousPermissionSignature
-      ) {
+      if (next.monitorsReady) {
         recoveryFailed.value = false;
       }
-      previousPermissionSignature = signature;
       status.value = next;
       return next;
     }
@@ -77,9 +67,10 @@ export const usePermissionStatusStore = defineStore(
       isRecovering.value = true;
       recoveryPromise = invoke<void>("ensure_input_monitors")
         .then(async () => {
-          recoveryFailed.value = false;
           await query();
-          return status.value?.monitorsReady === true;
+          const ready = status.value?.monitorsReady === true;
+          recoveryFailed.value = !ready;
+          return ready;
         })
         .catch(() => {
           recoveryFailed.value = true;

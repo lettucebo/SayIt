@@ -417,6 +417,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
     startPromise: Promise<unknown>,
   ): Promise<void> {
     if (pendingStartCleanup) return pendingStartCleanup;
+    clearDelayedMuteTimer();
     const cleanup = startPromise
       .catch(() => undefined)
       .then(async () => {
@@ -1066,10 +1067,15 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
         text: pasteText,
         restoreClipboard: !settingsStore.isCopyTranscriptionToClipboardEnabled,
       });
-      if (!isCurrentFlow()) return null;
-      isRecording.value = false;
-      transitionTo(params.rateLimited ? "error" : "success", params.successMessage, params.displayDurationMs);
-      startQualityMonitorAfterPaste();
+      const currentFlow = isCurrentFlow();
+      if (currentFlow) {
+        isRecording.value = false;
+        transitionTo(
+          params.rateLimited ? "error" : "success",
+          params.successMessage,
+          params.displayDurationMs,
+        );
+      }
       // api_usage FK 依賴 transcriptions — 必須等 transcription 寫入後才存 usage
       // retry 路徑使用 updateTranscriptionOnRetrySuccess，不走 INSERT
       if (!params.skipRecordSaving) {
@@ -1087,8 +1093,11 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
       const finalText = params.record.processedText ?? params.record.rawText;
       updateVocabularyWeightsAfterPaste(finalText);
 
-      // 修正偵測（fire-and-forget；API key / 設定檢查移至 flow 內部）
-      startCorrectionDetectionFlow(pasteText, params.record.id);
+      if (currentFlow) {
+        startQualityMonitorAfterPaste();
+        // 修正偵測（fire-and-forget；API key / 設定檢查移至 flow 內部）
+        startCorrectionDetectionFlow(pasteText, params.record.id);
+      }
       return pasteText;
     } catch (pasteError) {
       if (!isCurrentFlow()) return null;
@@ -1231,9 +1240,13 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
   }
 
   function applyDoubleTapModeSwitch() {
+    const pendingStart = pendingRecordingStart;
     isRecording.value = false;
     // 世代 +1：這輪錄音被雙擊靜默取消，途中的選取偵測回呼全部失效
     recordingEpoch += 1;
+    if (pendingStart) {
+      void cleanupAbortedRecordingStart(pendingStart);
+    }
     pendingClipboardSelectionCheck = false;
     pendingSelectionCapture = null;
 
@@ -1332,7 +1345,12 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
   }
 
   async function handleStartRecording() {
-    if (isRecording.value || pendingStartCleanup !== null) return;
+    if (
+      isRecording.value ||
+      pendingRecordingStart !== null ||
+      pendingStartCleanup !== null
+    )
+      return;
     invalidateCorrectionMonitor();
     isRecording.value = true;
     recordingStartTimestamp = performance.now();
@@ -1397,20 +1415,26 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
       });
       pendingRecordingStart = startPromise;
       await startPromise;
-      if (pendingStartCleanup) {
-        await pendingStartCleanup;
-      }
       if (
         isAborted.value ||
         probeEpoch !== recordingEpoch
       ) {
+        await cleanupAbortedRecordingStart(startPromise);
         return;
+      }
+      if (pendingStartCleanup) {
+        await pendingStartCleanup;
       }
       startElapsedTimer();
       transitionTo("recording", t("voiceFlow.recording"));
       writeInfoLog("useVoiceFlowStore: recording started");
     } catch (error) {
-      if (isAborted.value || probeEpoch !== recordingEpoch) return;
+      if (isAborted.value || probeEpoch !== recordingEpoch) {
+        if (startPromise) {
+          await cleanupAbortedRecordingStart(startPromise);
+        }
+        return;
+      }
       const permissionMessage = await permissionAwareMicrophoneMessage(
         getMicrophoneErrorMessage(error),
         probeEpoch,

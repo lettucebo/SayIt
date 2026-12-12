@@ -300,6 +300,7 @@ pub(crate) fn start_event_tap<R: Runtime>(
                             cancelled.clone(),
                             exited.clone(),
                             run_loop.clone(),
+                            &tap.mach_port,
                         );
                         if let Err(error) = ticket.publish(stopper) {
                             run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
@@ -314,12 +315,26 @@ pub(crate) fn start_event_tap<R: Runtime>(
                             log::error!("[keyboard-monitor] Failed to publish tap: {error}");
                             return;
                         }
+                        let mut lost = false;
                         while !cancelled.load(Ordering::Acquire) {
-                            CFRunLoop::run_in_mode(
+                            let result = CFRunLoop::run_in_mode(
                                 kCFRunLoopDefaultMode,
                                 Duration::from_millis(250),
                                 false,
                             );
+                            if matches!(
+                                result,
+                                core_foundation::runloop::CFRunLoopRunResult::Finished
+                            ) || !tap.is_alive()
+                            {
+                                lost = true;
+                                cancelled.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        if lost {
+                            ticket.disabled();
+                            crate::plugins::permission_health::wake_watchdog();
                         }
                         run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
                         tap.invalidate();

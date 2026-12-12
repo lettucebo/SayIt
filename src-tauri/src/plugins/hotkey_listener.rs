@@ -215,6 +215,11 @@ impl HotkeyListenerState {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn has_unhealthy_tap(&self) -> bool {
+        self.tap.has_unhealthy_handle()
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn stop_tap(&self) {
         self.tap.stop();
     }
@@ -729,8 +734,9 @@ pub(crate) fn start_event_tap<R: Runtime>(
                         event_type,
                         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
                     ) {
-                        callback_ticket.disabled();
-                        crate::plugins::permission_health::handle_hotkey_tap_lost(&app_handle);
+                        callback_ticket.disable_after(|| {
+                            crate::plugins::permission_health::handle_hotkey_tap_lost(&app_handle);
+                        });
                         crate::plugins::permission_health::wake_watchdog();
                         return;
                     }
@@ -906,6 +912,7 @@ pub(crate) fn start_event_tap<R: Runtime>(
                             cancelled.clone(),
                             exited.clone(),
                             current_run_loop.clone(),
+                            &tap.mach_port,
                         );
                         if let Err(error) = ticket.publish(stopper) {
                             current_run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
@@ -923,12 +930,27 @@ pub(crate) fn start_event_tap<R: Runtime>(
                         log::info!(
                             "[hotkey-listener] RunLoop started, listening for hotkey events..."
                         );
+                        let mut lost = false;
                         while !cancelled.load(Ordering::Acquire) {
-                            CFRunLoop::run_in_mode(
+                            let result = CFRunLoop::run_in_mode(
                                 core_foundation::runloop::kCFRunLoopDefaultMode,
                                 Duration::from_millis(250),
                                 false,
                             );
+                            if matches!(
+                                result,
+                                core_foundation::runloop::CFRunLoopRunResult::Finished
+                            ) || !tap.is_alive()
+                            {
+                                lost = true;
+                                cancelled.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        if lost {
+                            crate::plugins::permission_health::handle_hotkey_tap_lost(&app_handle);
+                            ticket.disabled();
+                            crate::plugins::permission_health::wake_watchdog();
                         }
                         current_run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
                         tap.invalidate();

@@ -35,7 +35,10 @@ const READY_STATUS = {
   monitorsReady: true,
 };
 
-async function mountCard() {
+async function mountCard(options: {
+  beforeMount?: (store: ReturnType<typeof usePermissionStatusStore>) => void;
+  expectedStatus?: typeof READY_STATUS & { monitorsReady: boolean };
+} = {}) {
   const pinia = createPinia();
   setActivePinia(pinia);
   const router = createRouter({
@@ -46,13 +49,16 @@ async function mountCard() {
   });
   await router.push("/settings?section=general");
   await router.isReady();
+  const store = usePermissionStatusStore();
+  options.beforeMount?.(store);
   const wrapper = mount(PermissionHealthCard, {
     global: {
       plugins: [i18n, pinia, router],
     },
   });
-  const store = usePermissionStatusStore();
-  await vi.waitFor(() => expect(store.status).toEqual(READY_STATUS));
+  await vi.waitFor(() =>
+    expect(store.status).toEqual(options.expectedStatus ?? READY_STATUS),
+  );
   return { wrapper, store, router };
 }
 
@@ -138,7 +144,59 @@ describe("PermissionHealthCard", () => {
         .toContain(i18n.global.t("permissionHealth.recoveryFailedMac"));
     });
     store.status = { ...READY_STATUS };
+    store.recoveryFailed = false;
     await wrapper.vm.$nextTick();
     expect(wrapper.find('[data-testid="permission-health-feedback"]').exists()).toBe(true);
+    await vi.waitFor(() =>
+      expect(wrapper.get('[data-testid="permission-health-feedback"]').text()).toBe(""),
+    );
+  });
+
+  it("[P0] 掛載前已失敗時立即顯示未簽名 macOS 指引", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Macintosh");
+    const degradedStatus = { ...READY_STATUS, monitorsReady: false };
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_permission_status") {
+        return Promise.resolve(degradedStatus);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const { wrapper } = await mountCard({
+      expectedStatus: degradedStatus,
+      beforeMount: (store) => {
+        store.status = degradedStatus;
+        store.recoveryFailed = true;
+      },
+    });
+
+    expect(wrapper.get('[data-testid="permission-health-feedback"]').text())
+      .toContain(i18n.global.t("permissionHealth.recoveryFailedMac"));
+  });
+
+  it("[P0] 輔助使用已允許但監聽未就緒時仍保留系統設定捷徑", async () => {
+    const degradedStatus = { ...READY_STATUS, monitorsReady: false };
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_permission_status") {
+        return Promise.resolve(degradedStatus);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const { wrapper } = await mountCard({
+      expectedStatus: degradedStatus,
+      beforeMount: (store) => {
+        store.status = degradedStatus;
+        store.recoveryFailed = true;
+      },
+    });
+
+    const button = wrapper.get(
+      '[data-testid="permission-health-open-accessibility"]',
+    );
+    await button.trigger("click");
+    expect(mockInvoke).toHaveBeenCalledWith("open_privacy_settings", {
+      pane: "accessibility",
+    });
   });
 });

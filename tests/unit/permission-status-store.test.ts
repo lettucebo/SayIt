@@ -158,4 +158,21 @@ describe("usePermissionStatusStore", () => {
       ),
     ).toHaveLength(2);
   });
+
+  it("[P0] permission 狀態變化不清除失敗，直到 monitorsReady 為 true", async () => {
+    const store = usePermissionStatusStore();
+    store.recoveryFailed = true;
+    mockInvoke
+      .mockResolvedValueOnce({
+        ...READY_STATUS,
+        microphone: "denied",
+        monitorsReady: false,
+      })
+      .mockResolvedValueOnce(READY_STATUS);
+
+    await store.query();
+    expect(store.recoveryFailed).toBe(true);
+    await store.query();
+    expect(store.recoveryFailed).toBe(false);
+  });
 });

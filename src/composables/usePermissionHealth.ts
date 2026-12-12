@@ -28,6 +28,7 @@ export interface PermissionHealthRow {
   problem: boolean;
   optional?: boolean;
   pane?: PrivacySettingsPane;
+  showPrivacySettings?: boolean;
   action?: "retry" | "route";
   target?: string;
 }
@@ -57,6 +58,13 @@ export function usePermissionHealth() {
         pane: entry.pane,
         state,
         problem: state === "denied",
+        showPrivacySettings:
+          (state !== "granted" &&
+            state !== "restricted" &&
+            state !== "notApplicable") ||
+          (entry.id === "accessibility" &&
+            status?.accessibility === "granted" &&
+            !status.monitorsReady),
       });
     }
 

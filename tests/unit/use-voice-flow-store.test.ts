@@ -267,6 +267,10 @@ vi.mock("../../src/stores/useSettingsStore", () => ({
     get promptMode() {
       return mockSettingsState.promptMode;
     },
+    set promptMode(value: string) {
+      mockSettingsState.promptMode = value;
+    },
+    savePromptMode: vi.fn().mockResolvedValue(undefined),
     refreshApiKey: vi.fn().mockResolvedValue(undefined),
     refreshTranscriptionApiKey: vi.fn().mockResolvedValue(undefined),
     refreshLlmApiKey: vi.fn().mockResolvedValue(undefined),
@@ -722,6 +726,38 @@ describe("useVoiceFlowStore", () => {
     );
   });
 
+  it("[P0] 雙擊切模式讓啟動過期時仍會釋放麥克風並拒絕清理期間的新啟動", async () => {
+    const startDeferred = createDeferredPromise<void>();
+    const stopDeferred = createDeferredPromise<void>();
+    const baseHandler = createMockInvokeHandler();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "start_recording") return startDeferred.promise;
+      if (cmd === "stop_recording") return stopDeferred.promise;
+      return baseHandler(cmd);
+    });
+
+    const store = useVoiceFlowStore();
+    await store.initialize();
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(pendingRecordingStarts()).toHaveLength(1));
+
+    triggerHotkeyEvent("hotkey:mode-toggle");
+    triggerHotkeyEvent("hotkey:pressed");
+    expect(pendingRecordingStarts()).toHaveLength(1);
+
+    startDeferred.resolvePromise();
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("stop_recording"),
+    );
+    triggerHotkeyEvent("hotkey:pressed");
+    expect(pendingRecordingStarts()).toHaveLength(1);
+
+    stopDeferred.resolvePromise();
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("restore_system_audio"),
+    );
+  });
+
   it("[P0] 舊轉錄回傳不得覆寫已中止後的新錄音世代", async () => {
     const staleTranscription = createDeferredPromise<unknown>();
     const baseHandler = createMockInvokeHandler();
@@ -888,6 +924,48 @@ describe("useVoiceFlowStore", () => {
       status: "success",
       message: "voiceFlow.pasteSuccess",
     });
+  });
+
+  it("[P0] 貼上已成功但流程已過期時仍保存歷史與音訊用量", async () => {
+    const pasteDeferred = createDeferredPromise<void>();
+    const baseHandler = createMockInvokeHandler();
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "paste_text") return pasteDeferred.promise;
+      return baseHandler(cmd);
+    });
+
+    const store = useVoiceFlowStore();
+    await store.initialize();
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(store.status).toBe("recording"));
+    triggerHotkeyEvent("hotkey:released");
+    await vi.waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("paste_text", {
+        text: "測試轉錄",
+        restoreClipboard: false,
+      }),
+    );
+
+    triggerHotkeyEvent("escape:pressed");
+    triggerHotkeyEvent("hotkey:pressed");
+    await vi.waitFor(() => expect(store.status).toBe("recording"));
+    pasteDeferred.resolvePromise();
+
+    await vi.waitFor(() => {
+      expect(mockAddTranscription).toHaveBeenCalledTimes(1);
+      expect(mockAddApiUsage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apiType: "whisper",
+          audioDurationMs: 2500,
+        }),
+      );
+    });
+    expect(store.status).toBe("recording");
+    expect(
+      mockInvoke.mock.calls.filter(
+        (call) => call[0] === "start_quality_monitor",
+      ),
+    ).toHaveLength(0);
   });
 
   describe("ESC 攔截啟用旗標同步（set_hotkey_capture_active）", () => {

@@ -42,12 +42,7 @@ function statusKey(row: PermissionHealthRow): string {
 }
 
 function canOpenPrivacySettings(row: PermissionHealthRow): boolean {
-  return (
-    row.pane !== undefined &&
-    row.state !== "granted" &&
-    row.state !== "restricted" &&
-    row.state !== "notApplicable"
-  );
+  return row.pane !== undefined && row.showPrivacySettings === true;
 }
 
 function hasProblem(row: PermissionHealthRow): boolean {
@@ -91,18 +86,29 @@ async function retryRecovery() {
     detectPermissionPlatform() === "macos"
       ? t("permissionHealth.recoveryFailedMac")
       : t("permissionHealth.recoveryFailed"),
+    { persistent: true },
   );
 }
 
-watch(recoveryFailed, (failed) => {
-  if (!failed) return;
-  feedback.show(
-    "error",
-    detectPermissionPlatform() === "macos"
-      ? t("permissionHealth.recoveryFailedMac")
-      : t("permissionHealth.recoveryFailed"),
-  );
-});
+watch(
+  [recoveryFailed, () => permissionStore.status?.monitorsReady === true],
+  ([failed, monitorsReady]) => {
+    if (failed) {
+      feedback.show(
+        "error",
+        detectPermissionPlatform() === "macos"
+          ? t("permissionHealth.recoveryFailedMac")
+          : t("permissionHealth.recoveryFailed"),
+        { persistent: true },
+      );
+      return;
+    }
+    if (monitorsReady) {
+      feedback.hide();
+    }
+  },
+  { immediate: true },
+);
 </script>
 
 <template>
@@ -179,6 +185,11 @@ watch(recoveryFailed, (failed) => {
               </Button>
               <Button
                 v-else-if="canOpenPrivacySettings(row)"
+                :data-testid="
+                  row.id === 'accessibility'
+                    ? 'permission-health-open-accessibility'
+                    : undefined
+                "
                 variant="outline"
                 size="sm"
                 @click="openPrivacySettings(row)"

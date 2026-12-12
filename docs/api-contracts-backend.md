@@ -120,7 +120,7 @@ invoke('get_build_arch') → string
 | `start_hotkey_recording`                 | `(state) → ()`                                                         |
 | `cancel_hotkey_recording`                | `(state) → ()`                                                         |
 
-**型別**（`src/types/settings.ts`）：
+**型別**：熱鍵設定位於 `src/types/settings.ts`；權限型別位於 `src/types/permissions.ts`。
 - `PresetTriggerKey` = `'fn' | 'option' | 'rightOption' | 'command' | 'rightAlt' | 'leftAlt' | 'control' | 'rightControl' | 'shift'`
 - `TriggerKey` = `PresetTriggerKey | { custom: { keycode: number } } | { combo: { modifiers: ModifierFlag[], keycode: number } }`
 - `ModifierFlag` = `'command' | 'control' | 'option' | 'shift' | 'fn'`
@@ -128,6 +128,7 @@ invoke('get_build_arch') → string
 - 前端 invoke 時傳 `{ triggerKey, triggerMode }`（camelCase）
 - `PermissionState = 'granted' | 'denied' | 'notDetermined' | 'restricted' | 'unknown' | 'notApplicable'`
 - `PermissionStatus = { accessibility, inputMonitoring, microphone, monitorsReady }`
+- `PrivacySettingsPane = 'accessibility' | 'inputMonitoring' | 'microphone'`
 - macOS `accessibility` 以 `AXIsProcessTrusted()` 被動查詢，`inputMonitoring` 以執行期 `CGPreflightListenEventAccess` lookup 查詢，`microphone` 透過 `AVCaptureDevice authorizationStatusForMediaType:`。Windows 麥克風會保守讀取裝置與使用者層 4 組 ConsentStore `Value`，任一明確 `Deny` 才回 `denied`；其餘回 `unknown`。
 - `monitorsReady` 代表熱鍵與鍵盤修正兩個原生 tap 均已啟動，不代表已實際收到按鍵事件。
 
@@ -177,7 +178,7 @@ invoke('start_correction_monitor', {
   sessionSequence: number,
 }) → Result<(), string>
 ```
-（Rust 端簽章為 `(app: AppHandle)`，由 Tauri 注入，呼叫端不傳。`start_correction_monitor` 為 async command，先以 `spawn_blocking` 確保雙輸入監聽可用，再啟動修正 session。）
+（Rust 端簽章為 `(app: AppHandle, session_id: String, session_sequence: u64)`；`AppHandle` 由 Tauri 注入，呼叫端只傳 `sessionId` / `sessionSequence`。`start_correction_monitor` 為 async command，先以 `spawn_blocking` 確保雙輸入監聽可用，再啟動修正 session。）
 `sessionSequence` 為前端單調序號；Rust 拒絕較舊序號，`correction-monitor:result` 會回傳同一 `sessionId`，避免延遲啟動的舊結果污染新一輪分析。
 
 ### 2.7 文字場讀取（4 個 · `plugins/text_field_reader.rs`）
