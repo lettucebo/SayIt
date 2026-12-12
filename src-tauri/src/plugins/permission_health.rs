@@ -1384,14 +1384,12 @@ mod macos_impl {
             }
 
             if !ax_granted {
-                let observed_hk = app
-                    .try_state::<hotkey_listener::HotkeyListenerState>()
-                    .and_then(|hotkey| hotkey.tap_slot().current_generation());
-                let observed_kb = app
-                    .try_state::<keyboard_monitor::KeyboardMonitorState>()
-                    .and_then(|keyboard| keyboard.tap_slot().current_generation());
                 if let Ok(_recovery) = super::RECOVERY.lock() {
-                    super::teardown_revoked_taps_under_recovery(&app, observed_hk, observed_kb);
+                    // Re-verify AX inside `RECOVERY` so a re-grant + rebuild that raced
+                    // ahead of us cannot be torn down by an outdated pre-lock read.
+                    if super::accessibility_permission_state() != PermissionState::Granted {
+                        super::teardown_revoked_taps_under_recovery(&app, None, None);
+                    }
                 }
             } else if let Err(error) = super::ensure_input_monitors_blocking(app.clone()) {
                 log::warn!("[permission-health] Monitor recovery failed: {error}");
@@ -1539,22 +1537,35 @@ fn teardown_revoked_taps_under_recovery<R: Runtime>(
 pub fn get_permission_status<R: Runtime>(app: AppHandle<R>) -> PermissionStatus {
     #[cfg(target_os = "macos")]
     {
+        // Sample tap generations BEFORE querying AX so any observed `Denied` can only
+        // ever be bound to a tap generation that already existed before the revocation read.
+        let pre_hk_gen = app
+            .try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
+            .and_then(|hotkey| hotkey.tap_slot().current_generation());
+        let pre_kb_gen = app
+            .try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
+            .and_then(|keyboard| keyboard.tap_slot().current_generation());
+
         let accessibility = accessibility_permission_state();
         let input_monitoring = input_monitoring_permission_state();
         let microphone = microphone_permission_state();
 
         if accessibility == PermissionState::Denied {
-            let observed_hk = app
-                .try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
-                .and_then(|hotkey| hotkey.tap_slot().current_generation());
-            let observed_kb = app
-                .try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
-                .and_then(|keyboard| keyboard.tap_slot().current_generation());
+            let confirmed_hk = pre_hk_gen.filter(|&before| {
+                app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
+                    .and_then(|hotkey| hotkey.tap_slot().current_generation())
+                    == Some(before)
+            });
+            let confirmed_kb = pre_kb_gen.filter(|&before| {
+                app.try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
+                    .and_then(|keyboard| keyboard.tap_slot().current_generation())
+                    == Some(before)
+            });
             if let Ok(_recovery) = RECOVERY.try_lock() {
-                teardown_revoked_taps_under_recovery(&app, observed_hk, observed_kb);
+                teardown_revoked_taps_under_recovery(&app, confirmed_hk, confirmed_kb);
                 wake_watchdog();
             } else {
-                macos_impl::request_generation_revocation(observed_hk, observed_kb);
+                macos_impl::request_generation_revocation(confirmed_hk, confirmed_kb);
             }
         }
 
