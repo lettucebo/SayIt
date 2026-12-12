@@ -1,4 +1,4 @@
-import { mount } from "@vue/test-utils";
+import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createI18n } from "vue-i18n";
 import { nextTick } from "vue";
@@ -11,10 +11,15 @@ import FeatureGuideView from "../../src/views/FeatureGuideView.vue";
 
 const mocks = vi.hoisted(() => ({
   open: vi.fn(),
+  invoke: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/plugin-shell", () => ({
   open: mocks.open,
+}));
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: mocks.invoke,
 }));
 
 type Messages = Record<string, unknown>;
@@ -47,24 +52,27 @@ describe("FeatureGuideView 更新亮點卡片", () => {
     // vitest 未套用 vite define，須手動注入版本號，否則 mount 會 ReferenceError。
     vi.stubGlobal("__APP_VERSION__", "9.9.9");
     mocks.open.mockReset();
+    mocks.invoke.mockReset();
     mocks.open.mockResolvedValue(undefined);
+    mocks.invoke.mockResolvedValue("aarch64");
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
-  it("[P1] 更新亮點卡片應是頁面第一個元素並顯示當下版本號", () => {
+  it("[P1] 更新亮點卡片應是頁面第一個元素並顯示當下版本號", async () => {
     const wrapper = mount(FeatureGuideView, {
       global: { plugins: [createTestI18n()] },
     });
+    await flushPromises();
 
     const first = wrapper.element.firstElementChild;
     expect(first?.getAttribute("data-testid")).toBe("whats-new");
 
     const card = wrapper.get('[data-testid="whats-new"]');
-    expect(card.text()).toContain("9.9.9");
-    expect(card.text()).not.toContain("ARM64");
+    const title = card.get('[data-slot="card-title"]');
+    expect(title.text()).toBe("本次更新重點（v9.9.9）");
   });
 
   it("[P2] 應依序渲染 upgradeNotice 的每個 item，且不出現未翻譯的 key", () => {
@@ -95,10 +103,11 @@ describe("FeatureGuideView 更新亮點卡片", () => {
 
     i18n.global.locale.value = "en";
     await nextTick();
+    await flushPromises();
 
     const card = wrapper.get('[data-testid="whats-new"]');
-    expect(card.text()).toContain("What's new in v9.9.9");
-    expect(card.text()).not.toContain("ARM64");
+    const title = card.get('[data-slot="card-title"]');
+    expect(title.text()).toBe("What's new in v9.9.9");
     const items = wrapper
       .findAll('[data-testid="whats-new"] li')
       .map((li) => li.text());
