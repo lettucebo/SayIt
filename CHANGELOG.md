@@ -2,6 +2,20 @@
 
 SayIt 版本更新紀錄。
 
+## [1.3.0] - 2026-12-12
+
+### Added
+
+- Windows on ARM 現在提供原生 ARM64 建置與對應更新套件，不再需要透過 x64 模擬執行；CI 與發版流程會同步驗證 macOS ARM64／Intel、Windows ARM64／x64 四個平台，首次包含 ARM64 的正式版會公開固定下載檔。
+
+### Improved
+
+- Dashboard 側邊欄的版本號旁現在會顯示目前執行檔架構，例如 `ARM64` 或 `x64`，方便確認安裝內容。架構由後端在執行時回報，不會改動跨平台共用的前端檔案與 Sentry sourcemap。
+
+### Fixed
+
+- 修正不同 CPU 架構建置後前端 chunk hash 與 Sentry sourcemap 不一致、導致 x64 錯誤無法正確反混淆的問題。同時將手動發版 checkout 明確鎖定至 `refs/tags/<tag>`，避免同名 branch 被誤當成正式版來源。
+
 ## [1.2.5] - 2026-12-11
 
 ### Added

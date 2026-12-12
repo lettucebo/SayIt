@@ -760,9 +760,9 @@
     },
     "upgradeNotice": {
       "title": "SayIt Update Summary",
-      "item1": "Settings is now organized into five categories. In AI & text, speech transcription and text enhancement can choose services and models independently; credentials and sign-in live in Service connections instead of being entered repeatedly.",
-      "item2": "Connection settings clearly separate saved values from unsaved drafts. Before loading deployments or running workflow tests, save or discard changes; advanced Azure settings stay collapsed by default to prevent accidental edits.",
-      "item3": "General & recording can refresh audio input devices and show a live volume preview. The preview stops when you leave the category, while your device selection and recording settings are preserved.",
+      "item1": "SayIt now offers a native Windows on ARM (ARM64) build with a matching ARM64 update package, so it can run without relying on x64 emulation.",
+      "item2": "The sidebar version label now shows the running binary architecture, such as ARM64 or x64, so you can confirm which build is installed.",
+      "item3": "Release checks now verify update assets for all four platforms, while architecture-independent frontend files and error-tracking sourcemaps keep updates and diagnostics consistent.",
       "dismiss": "Got it"
     }
   },
