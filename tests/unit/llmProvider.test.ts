@@ -159,6 +159,13 @@ describe("llmProvider.ts", () => {
       expect(headers.Authorization).toBeUndefined();
     });
 
+    it("[P0] Anthropic：包含 direct browser access opt-in header", () => {
+      const { init } = buildFetchParams("anthropic", BASE_REQUEST, TEST_API_KEY);
+
+      const headers = init.headers as Record<string, string>;
+      expect(headers["anthropic-dangerous-direct-browser-access"]).toBe("true");
+    });
+
     it("[P0] Anthropic：system message 提取到頂層", () => {
       const { init } = buildFetchParams("anthropic", BASE_REQUEST, TEST_API_KEY);
       const body = JSON.parse(init.body as string);
