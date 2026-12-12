@@ -26,6 +26,12 @@ const MAX_VAD_RESAMPLED_SAMPLES: usize = MAX_VAD_RAW_AUDIO_BYTES / 2;
 
 static MODEL: OnceLock<Result<Arc<TypedSimplePlan>, String>> = OnceLock::new();
 
+pub(crate) enum PreparedWav {
+    Original,
+    Trimmed(Vec<u8>),
+    Silence,
+}
+
 fn within_raw_audio_ceiling(raw_len: usize) -> bool {
     raw_len <= MAX_VAD_RAW_AUDIO_BYTES
 }
@@ -57,7 +63,7 @@ fn model() -> Result<&'static Arc<TypedSimplePlan>, String> {
         .map_err(ToOwned::to_owned)
 }
 
-pub(crate) fn speech_probabilities(samples_16k: &[f32]) -> Result<Vec<f32>, String> {
+pub(crate) fn speech_probabilities(samples_16k: &[i16]) -> Result<Vec<f32>, String> {
     let plan = model()?;
     let mut state = vec![0.0_f32; STATE_ELEMENTS];
     let mut context = [0.0_f32; CONTEXT_SAMPLES];
@@ -67,14 +73,16 @@ pub(crate) fn speech_probabilities(samples_16k: &[f32]) -> Result<Vec<f32>, Stri
         .try_reserve_exact(chunk_count)
         .map_err(|error| format!("failed to allocate Silero probability buffer: {error}"))?;
 
+    let mut input = vec![0.0_f32; MODEL_INPUT_SAMPLES];
     for chunk in samples_16k.chunks(CHUNK_SAMPLES) {
-        let mut input = Vec::new();
-        input
-            .try_reserve_exact(MODEL_INPUT_SAMPLES)
-            .map_err(|error| format!("failed to allocate Silero input buffer: {error}"))?;
-        input.extend_from_slice(&context);
-        input.extend_from_slice(chunk);
-        input.resize(MODEL_INPUT_SAMPLES, 0.0);
+        input[..CONTEXT_SAMPLES].copy_from_slice(&context);
+        for (output, &sample) in input[CONTEXT_SAMPLES..CONTEXT_SAMPLES + chunk.len()]
+            .iter_mut()
+            .zip(chunk)
+        {
+            *output = f32::from(sample) / 32_768.0;
+        }
+        input[CONTEXT_SAMPLES + chunk.len()..].fill(0.0);
 
         let audio_tensor = Tensor::from_shape(&[1, MODEL_INPUT_SAMPLES], &input)
             .map_err(|error| format!("failed to build Silero audio tensor: {error}"))?;
@@ -119,15 +127,16 @@ pub(crate) fn speech_probabilities(samples_16k: &[f32]) -> Result<Vec<f32>, Stri
             .map_err(|error| format!("failed to allocate Silero state buffer: {error}"))?;
         state.extend_from_slice(next_state);
 
-        let source_context = if chunk.len() >= CONTEXT_SAMPLES {
-            &chunk[chunk.len() - CONTEXT_SAMPLES..]
+        if chunk.len() >= CONTEXT_SAMPLES {
+            let context_start = CONTEXT_SAMPLES + chunk.len() - CONTEXT_SAMPLES;
+            context.copy_from_slice(&input[context_start..context_start + CONTEXT_SAMPLES]);
         } else {
-            chunk
-        };
-        context.fill(0.0);
-        if !source_context.is_empty() {
-            let destination_start = CONTEXT_SAMPLES - source_context.len();
-            context[destination_start..].copy_from_slice(source_context);
+            let retained = CONTEXT_SAMPLES - chunk.len();
+            context.copy_within(chunk.len().., 0);
+            context[retained..].fill(0.0);
+            for (output, &sample) in context[retained..].iter_mut().zip(chunk) {
+                *output = f32::from(sample) / 32_768.0;
+            }
         }
     }
 
@@ -177,13 +186,39 @@ pub(crate) fn speech_segments(probabilities: &[f32]) -> Vec<(u32, u32)> {
         .collect()
 }
 
-pub(crate) fn trim(samples_16k: &[i16], segments: &[(u32, u32)]) -> Result<Vec<i16>, String> {
-    let mut trimmed = Vec::new();
+fn trimmed_sample_count(samples_len: usize, segments: &[(u32, u32)]) -> Result<usize, String> {
+    let mut total = 0_usize;
     for (segment_index, &(start, end)) in segments.iter().enumerate() {
         if segment_index > 0 {
-            trimmed
-                .try_reserve_exact(SEAM_SILENCE_SAMPLES)
-                .map_err(|error| format!("failed to allocate VAD seam silence: {error}"))?;
+            total = total
+                .checked_add(SEAM_SILENCE_SAMPLES)
+                .ok_or_else(|| "VAD trimmed length overflowed".to_string())?;
+        }
+        let speech_start = start as usize;
+        let speech_end = end as usize;
+        let padded_start = speech_start.saturating_sub(SPEECH_PADDING_SAMPLES);
+        let padded_end = speech_end
+            .saturating_add(SPEECH_PADDING_SAMPLES)
+            .min(samples_len);
+        let retained_len = padded_end.checked_sub(padded_start).ok_or_else(|| {
+            format!("VAD segment [{speech_start}, {speech_end}) is outside {samples_len} samples")
+        })?;
+        total = total
+            .checked_add(retained_len)
+            .ok_or_else(|| "VAD trimmed length overflowed".to_string())?;
+    }
+    Ok(total)
+}
+
+pub(crate) fn trim(samples_16k: &[i16], segments: &[(u32, u32)]) -> Result<Vec<i16>, String> {
+    let output_len = trimmed_sample_count(samples_16k.len(), segments)?;
+    let mut trimmed = Vec::new();
+    trimmed
+        .try_reserve_exact(output_len)
+        .map_err(|error| format!("failed to allocate trimmed audio buffer: {error}"))?;
+
+    for (segment_index, &(start, end)) in segments.iter().enumerate() {
+        if segment_index > 0 {
             trimmed.resize(trimmed.len() + SEAM_SILENCE_SAMPLES, 0);
         }
 
@@ -199,15 +234,12 @@ pub(crate) fn trim(samples_16k: &[i16], segments: &[(u32, u32)]) -> Result<Vec<i
                 samples_16k.len()
             )
         })?;
-        trimmed
-            .try_reserve_exact(retained.len())
-            .map_err(|error| format!("failed to allocate trimmed audio: {error}"))?;
         trimmed.extend_from_slice(retained);
     }
     Ok(trimmed)
 }
 
-fn decode_wav_to_mono(wav_data: &[u8]) -> Result<(Vec<i16>, u32), String> {
+fn decode_wav_to_mono(wav_data: &[u8]) -> Result<(Vec<i16>, u32, u16), String> {
     let mut reader = hound::WavReader::new(Cursor::new(wav_data))
         .map_err(|error| format!("failed to parse WAV: {error}"))?;
     let spec = reader.spec();
@@ -252,7 +284,7 @@ fn decode_wav_to_mono(wav_data: &[u8]) -> Result<(Vec<i16>, u32), String> {
         return Err("VAD WAV ended in the middle of an audio frame".to_string());
     }
 
-    Ok((mono, spec.sample_rate))
+    Ok((mono, spec.sample_rate, spec.channels))
 }
 
 fn gcd(mut left: u64, mut right: u64) -> u64 {
@@ -377,58 +409,66 @@ pub(crate) fn resample_to_16k(samples: &[i16], input_rate: u32) -> Result<Vec<i1
     Ok(output)
 }
 
-fn decode_prepare_inputs(wav_data: &[u8]) -> Result<(Vec<i16>, Vec<f32>), String> {
-    let (mono, input_rate) = decode_wav_to_mono(wav_data)?;
+fn decode_prepare_inputs(wav_data: &[u8]) -> Result<(Vec<i16>, bool), String> {
+    let (mono, input_rate, channels) = decode_wav_to_mono(wav_data)?;
     let samples_16k = if input_rate == SAMPLE_RATE {
         mono
     } else {
         resample_to_16k(&mono, input_rate)?
     };
-    let normalized = samples_16k
-        .iter()
-        .map(|&sample| f32::from(sample) / 32_768.0)
-        .collect();
-    Ok((samples_16k, normalized))
+    let is_original_16k_mono = input_rate == SAMPLE_RATE && channels == 1;
+    Ok((samples_16k, is_original_16k_mono))
 }
 
 fn prepare_wav_inner(
     wav_data: &[u8],
-    infer: impl FnOnce(&[f32]) -> Result<Vec<f32>, String>,
-) -> Result<Option<Vec<u8>>, String> {
-    let (samples_16k, normalized) = decode_prepare_inputs(wav_data)?;
-    let probabilities = infer(&normalized)?;
+    infer: impl FnOnce(&[i16]) -> Result<Vec<f32>, String>,
+) -> Result<PreparedWav, String> {
+    let (samples_16k, is_original_16k_mono) = decode_prepare_inputs(wav_data)?;
+    let probabilities = infer(&samples_16k)?;
     let segments = speech_segments(&probabilities);
     if segments.is_empty() {
-        return Ok(None);
+        return Ok(PreparedWav::Silence);
     }
+
+    let trimmed_len = trimmed_sample_count(samples_16k.len(), &segments)?;
+    if trimmed_len >= samples_16k.len() {
+        if is_original_16k_mono {
+            return Ok(PreparedWav::Original);
+        }
+        let encoded = encode_wav(&samples_16k, SAMPLE_RATE)
+            .map_err(|error| format!("failed to encode resampled WAV without trimming: {error}"))?;
+        return Ok(PreparedWav::Trimmed(encoded));
+    }
+
     let trimmed = trim(&samples_16k, &segments)?;
     let encoded = encode_wav(&trimmed, SAMPLE_RATE)
         .map_err(|error| format!("failed to encode VAD-trimmed WAV: {error}"))?;
-    Ok(Some(encoded))
+    Ok(PreparedWav::Trimmed(encoded))
 }
 
 fn prepare_wav_with_inference(
     original: &[u8],
-    infer: impl FnOnce(&[f32]) -> Result<Vec<f32>, String>,
-) -> Option<Vec<u8>> {
+    infer: impl FnOnce(&[i16]) -> Result<Vec<f32>, String>,
+) -> PreparedWav {
     if !within_raw_audio_ceiling(original.len()) {
         log::warn!(
             "[vad] Raw WAV exceeds the {} byte safety ceiling; sending original audio unchanged",
             MAX_VAD_RAW_AUDIO_BYTES
         );
-        return Some(original.to_vec());
+        return PreparedWav::Original;
     }
 
     match prepare_wav_inner(original, infer) {
         Ok(prepared) => prepared,
         Err(error) => {
             log::warn!("[vad] Failed to prepare WAV ({error}); sending original audio unchanged");
-            Some(original.to_vec())
+            PreparedWav::Original
         }
     }
 }
 
-pub(crate) fn prepare_wav(original: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn prepare_wav(original: &[u8]) -> PreparedWav {
     prepare_wav_with_inference(original, speech_probabilities)
 }
 
@@ -483,13 +523,11 @@ mod tests {
 
     #[test]
     fn speech_probabilities_match_silero_golden_fixture() {
-        let (samples, rate) = decode_wav_to_mono(SPEECH_FIXTURE).expect("fixture decodes");
+        let (samples, rate, channels) =
+            decode_wav_to_mono(SPEECH_FIXTURE).expect("fixture decodes");
         assert_eq!(rate, SAMPLE_RATE);
-        let normalized: Vec<_> = samples
-            .iter()
-            .map(|&sample| f32::from(sample) / 32_768.0)
-            .collect();
-        let actual = speech_probabilities(&normalized).expect("fixture inference");
+        assert_eq!(channels, 1);
+        let actual = speech_probabilities(&samples).expect("fixture inference");
         let expected: Vec<f32> =
             serde_json::from_str(SPEECH_PROBABILITIES).expect("golden probabilities");
         assert_eq!(actual.len(), expected.len());
@@ -506,13 +544,14 @@ mod tests {
 
     #[test]
     fn real_noise_fixture_has_no_speech_segments() {
-        let prepared = prepare_wav(NOISE_FIXTURE);
-        assert!(prepared.is_none(), "background noise must not be sent");
+        assert!(matches!(prepare_wav(NOISE_FIXTURE), PreparedWav::Silence));
     }
 
     #[test]
     fn real_speech_fixture_is_trimmed_to_mono_16khz() {
-        let prepared = prepare_wav(SPEECH_FIXTURE).expect("speech fixture prepares");
+        let PreparedWav::Trimmed(prepared) = prepare_wav(SPEECH_FIXTURE) else {
+            panic!("speech fixture must be trimmed");
+        };
         assert!(prepared.len() < SPEECH_FIXTURE.len());
         let reader = hound::WavReader::new(Cursor::new(&prepared)).expect("trimmed WAV parses");
         assert_eq!(reader.spec().channels, 1);
@@ -550,6 +589,63 @@ mod tests {
         );
         assert_eq!(trimmed[0], samples[2_000]);
         assert_eq!(trimmed[seam_start + SEAM_SILENCE_SAMPLES], samples[32_000]);
+    }
+
+    #[test]
+    fn close_segments_never_make_prepared_wav_longer_than_untrimmed_16khz() {
+        let samples = vec![7_000_i16; 80 * CHUNK_SAMPLES];
+        let original = encode_fixture(&samples, SAMPLE_RATE, 1);
+        let mut probabilities = vec![0.1_f32; 80];
+        probabilities[16..24].fill(0.9);
+        probabilities[56..64].fill(0.9);
+        let segments = speech_segments(&probabilities);
+
+        assert_eq!(
+            segments,
+            vec![
+                (16 * CHUNK_SAMPLES as u32, 24 * CHUNK_SAMPLES as u32),
+                (56 * CHUNK_SAMPLES as u32, 64 * CHUNK_SAMPLES as u32),
+            ]
+        );
+        assert_eq!(
+            segments[1].0 as usize - segments[0].1 as usize,
+            1_024 * SAMPLE_RATE as usize / 1_000
+        );
+        assert!(
+            trimmed_sample_count(samples.len(), &segments).expect("trim length") > samples.len()
+        );
+
+        assert!(matches!(
+            prepare_wav_with_inference(&original, |_| Ok(probabilities)),
+            PreparedWav::Original
+        ));
+    }
+
+    #[test]
+    fn no_gain_trim_resamples_original_rate_without_extra_sample_expansion() {
+        let source = vec![7_000_i16; 3 * 80 * CHUNK_SAMPLES];
+        let original_48k = encode_fixture(&source, 48_000, 1);
+        let mut probabilities = vec![0.1_f32; 80];
+        probabilities[16..24].fill(0.9);
+        probabilities[56..64].fill(0.9);
+
+        let PreparedWav::Trimmed(resampled_untrimmed) =
+            prepare_wav_with_inference(&original_48k, |samples| {
+                assert_eq!(samples.len(), 80 * CHUNK_SAMPLES);
+                Ok(probabilities)
+            })
+        else {
+            panic!("48 kHz no-gain fallback must emit the 16 kHz untrimmed audio");
+        };
+        let reader =
+            hound::WavReader::new(Cursor::new(&resampled_untrimmed)).expect("resampled WAV parses");
+        assert_eq!(reader.spec().sample_rate, SAMPLE_RATE);
+        assert_eq!(reader.spec().channels, 1);
+        assert_eq!(reader.duration(), (80 * CHUNK_SAMPLES) as u32);
+        assert_eq!(
+            resampled_untrimmed.len(),
+            44 + 80 * CHUNK_SAMPLES * std::mem::size_of::<i16>()
+        );
     }
 
     #[test]
@@ -603,17 +699,17 @@ mod tests {
             interleaved.extend_from_slice(&[2_000, 4_000]);
         }
         let wav = encode_fixture(&interleaved, 48_000, 2);
-        let (samples, normalized) = decode_prepare_inputs(&wav).expect("stereo WAV prepares");
+        let (samples, is_original_16k_mono) =
+            decode_prepare_inputs(&wav).expect("stereo WAV prepares");
         assert_eq!(samples.len(), SAMPLE_RATE as usize);
-        assert_eq!(normalized.len(), samples.len());
+        assert!(!is_original_16k_mono);
         assert_eq!(samples[1_000], 3_000);
     }
 
     #[test]
     fn invalid_wav_fails_open_to_original_bytes() {
-        let original = b"not a wav".to_vec();
-        let prepared = prepare_wav(&original).expect("fail-open returns original");
-        assert_eq!(prepared, original);
+        let original = b"not a wav";
+        assert!(matches!(prepare_wav(original), PreparedWav::Original));
     }
 
     #[test]
@@ -624,7 +720,7 @@ mod tests {
                 &original,
                 |_| Err("injected inference failure".to_string()),
             );
-        assert_eq!(prepared, Some(original));
+        assert!(matches!(prepared, PreparedWav::Original));
     }
 
     #[test]

@@ -4965,6 +4965,7 @@ dependencies = [
  "apple-native-keyring-store",
  "arboard",
  "base64 0.23.0",
+ "bytes",
  "core-foundation 0.10.1",
  "core-graphics 0.24.0",
  "cpal",
