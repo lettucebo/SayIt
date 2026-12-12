@@ -226,11 +226,6 @@ impl HotkeyListenerState {
     }
 
     #[cfg(target_os = "macos")]
-    pub(crate) fn has_unhealthy_tap(&self) -> bool {
-        self.tap.has_unhealthy_handle()
-    }
-
-    #[cfg(target_os = "macos")]
     pub(crate) fn stop_tap(&self) {
         self.tap.stop();
     }

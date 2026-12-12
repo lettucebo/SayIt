@@ -102,22 +102,12 @@ pub mod lifecycle {
         }
 
         pub fn ready(&self) -> bool {
-            self.state
+            let handle = self
+                .state
                 .lock()
-                .map(|state| state.handle.as_ref().is_some_and(StopHandle::is_alive))
-                .unwrap_or(false)
-        }
-
-        pub fn has_unhealthy_handle(&self) -> bool {
-            self.state
-                .lock()
-                .map(|state| {
-                    state
-                        .handle
-                        .as_ref()
-                        .is_some_and(|handle| !handle.is_alive())
-                })
-                .unwrap_or(false)
+                .ok()
+                .and_then(|state| state.handle.clone());
+            handle.is_some_and(|handle| handle.is_alive())
         }
 
         pub fn stop(&self) {
@@ -144,13 +134,27 @@ pub mod lifecycle {
             }
         }
 
+        #[cfg_attr(not(test), allow(dead_code))]
         pub fn ensure<F>(&self, start: F) -> Result<(), String>
         where
             F: FnOnce(Ticket<H>) -> Result<(), String>,
         {
-            self.ensure_with_publish_timeout(start, PUBLISH_TIMEOUT)
+            self.ensure_with_unhealthy_hook(start, || {})
         }
 
+        pub fn ensure_with_unhealthy_hook<F, U>(
+            &self,
+            start: F,
+            on_unhealthy: U,
+        ) -> Result<(), String>
+        where
+            F: FnOnce(Ticket<H>) -> Result<(), String>,
+            U: FnMut(),
+        {
+            self.ensure_with_publish_timeout_and_hook(start, on_unhealthy, PUBLISH_TIMEOUT)
+        }
+
+        #[cfg(test)]
         fn ensure_with_publish_timeout<F>(
             &self,
             start: F,
@@ -159,11 +163,23 @@ pub mod lifecycle {
         where
             F: FnOnce(Ticket<H>) -> Result<(), String>,
         {
+            self.ensure_with_publish_timeout_and_hook(start, || {}, publish_timeout)
+        }
+
+        fn ensure_with_publish_timeout_and_hook<F, U>(
+            &self,
+            start: F,
+            mut on_unhealthy: U,
+            publish_timeout: Duration,
+        ) -> Result<(), String>
+        where
+            F: FnOnce(Ticket<H>) -> Result<(), String>,
+            U: FnMut(),
+        {
             enum Next<H> {
-                Ready,
+                CheckAlive(H, u64),
                 WaitDrain(H, u64),
                 WaitStart(StartControl, u64),
-                StopUnhealthy(H, u64),
                 Start(Ticket<H>, Receiver<Result<(), String>>),
             }
 
@@ -173,14 +189,7 @@ pub mod lifecycle {
                     .lock()
                     .map_err(|_| "按鍵監聽狀態鎖定失敗".to_string())?;
                 if let Some(handle) = state.handle.clone() {
-                    if handle.is_alive() {
-                        Next::Ready
-                    } else {
-                        state.handle = None;
-                        state.generation = state.generation.wrapping_add(1);
-                        state.draining = Some(handle.clone());
-                        Next::StopUnhealthy(handle, state.generation)
-                    }
+                    Next::CheckAlive(handle, state.generation)
                 } else if let Some(old) = state.draining.clone() {
                     Next::WaitDrain(old, state.generation)
                 } else if let Some(starting) = state.starting.clone() {
@@ -202,7 +211,32 @@ pub mod lifecycle {
             };
 
             match next {
-                Next::Ready => Ok(()),
+                Next::CheckAlive(handle, generation) => {
+                    if handle.is_alive() {
+                        return Ok(());
+                    }
+                    // Route unhealthy handle teardown through the caller's gated hook
+                    // (e.g. `teardown_hotkey_tap_and_abort`) before waiting for drain/rebuild.
+                    on_unhealthy();
+                    let still_same_unhealthy = {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .map_err(|_| "按鍵監聽狀態鎖定失敗".to_string())?;
+                        if state.generation == generation && state.handle.is_some() {
+                            let old = state.handle.take();
+                            state.generation = state.generation.wrapping_add(1);
+                            state.draining = old.clone();
+                            old
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(old) = still_same_unhealthy {
+                        old.stop();
+                    }
+                    self.ensure_with_publish_timeout_and_hook(start, on_unhealthy, publish_timeout)
+                }
                 Next::WaitDrain(old, generation) => {
                     if !old.wait_stopped(DRAIN_TIMEOUT) {
                         return Err("舊按鍵監聽尚未停止".to_string());
@@ -212,7 +246,7 @@ pub mod lifecycle {
                             state.draining = None;
                         }
                     }
-                    self.ensure_with_publish_timeout(start, publish_timeout)
+                    self.ensure_with_publish_timeout_and_hook(start, on_unhealthy, publish_timeout)
                 }
                 Next::WaitStart(starting, generation) => {
                     if !starting.wait_exited(DRAIN_TIMEOUT) {
@@ -223,21 +257,10 @@ pub mod lifecycle {
                             state.starting = None;
                         }
                     }
-                    self.ensure_with_publish_timeout(start, publish_timeout)
-                }
-                Next::StopUnhealthy(old, generation) => {
-                    old.stop();
-                    if !old.wait_stopped(DRAIN_TIMEOUT) {
-                        return Err("舊按鍵監聽尚未停止".to_string());
-                    }
-                    if let Ok(mut state) = self.state.lock() {
-                        if state.generation == generation {
-                            state.draining = None;
-                        }
-                    }
-                    self.ensure_with_publish_timeout(start, publish_timeout)
+                    self.ensure_with_publish_timeout_and_hook(start, on_unhealthy, publish_timeout)
                 }
                 Next::Start(ticket, receiver) => {
+                    // `start` must spawn a background worker so `publish` cannot deadlock on `sync_channel(0)`.
                     if let Err(error) = start(ticket.clone()) {
                         ticket.fail_before_worker(error.clone());
                         return Err(error);
@@ -420,6 +443,7 @@ pub mod lifecycle {
         snapshot_and_reset()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn ensure_pair<HA, HB>(
         first: &Slot<HA>,
         start_first: impl FnOnce(Ticket<HA>) -> Result<(), String>,
@@ -430,8 +454,23 @@ pub mod lifecycle {
         HA: StopHandle,
         HB: StopHandle,
     {
-        first.ensure(start_first)?;
-        second.ensure(start_second)
+        ensure_pair_with_unhealthy_hooks(first, start_first, || {}, second, start_second, || {})
+    }
+
+    pub fn ensure_pair_with_unhealthy_hooks<HA, HB>(
+        first: &Slot<HA>,
+        start_first: impl FnOnce(Ticket<HA>) -> Result<(), String>,
+        on_first_unhealthy: impl FnMut(),
+        second: &Slot<HB>,
+        start_second: impl FnOnce(Ticket<HB>) -> Result<(), String>,
+        on_second_unhealthy: impl FnMut(),
+    ) -> Result<(), String>
+    where
+        HA: StopHandle,
+        HB: StopHandle,
+    {
+        first.ensure_with_unhealthy_hook(start_first, on_first_unhealthy)?;
+        second.ensure_with_unhealthy_hook(start_second, on_second_unhealthy)
     }
 
     #[cfg(test)]
@@ -640,7 +679,76 @@ pub mod lifecycle {
         }
 
         #[test]
-        fn tap_loss_activity_is_captured_before_handle_is_stopped() {
+        fn unhealthy_handle_invokes_teardown_hook_before_rebuilding() {
+            #[derive(Clone)]
+            struct LiveHandle {
+                alive: Arc<AtomicBool>,
+                events: Arc<Mutex<Vec<&'static str>>>,
+            }
+
+            impl StopHandle for LiveHandle {
+                fn stop(&self) {
+                    self.events.lock().unwrap().push("stop");
+                }
+
+                fn wait_stopped(&self, _timeout: Duration) -> bool {
+                    self.events.lock().unwrap().push("wait_stopped");
+                    true
+                }
+
+                fn is_alive(&self) -> bool {
+                    self.alive.load(Ordering::SeqCst)
+                }
+            }
+
+            let slot = Slot::new();
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let first_alive = Arc::new(AtomicBool::new(true));
+            let first_handle = LiveHandle {
+                alive: first_alive.clone(),
+                events: events.clone(),
+            };
+            slot.ensure(move |ticket| {
+                thread::spawn(move || {
+                    ticket.publish(first_handle).unwrap();
+                });
+                Ok(())
+            })
+            .unwrap();
+
+            // Simulate tap going silently unhealthy right before `ensure_with_unhealthy_hook`.
+            first_alive.store(false, Ordering::SeqCst);
+            let replacement = LiveHandle {
+                alive: Arc::new(AtomicBool::new(true)),
+                events: events.clone(),
+            };
+            let hook_events = events.clone();
+            let start_events = events.clone();
+            let hook_slot = slot.clone();
+            slot.ensure_with_unhealthy_hook(
+                move |ticket| {
+                    start_events.lock().unwrap().push("start_new");
+                    thread::spawn(move || {
+                        ticket.publish(replacement).unwrap();
+                    });
+                    Ok(())
+                },
+                move || {
+                    hook_events.lock().unwrap().push("teardown_hook");
+                    hook_slot.stop();
+                },
+            )
+            .unwrap();
+
+            assert!(slot.ready());
+            assert_eq!(
+                *events.lock().unwrap(),
+                ["teardown_hook", "stop", "wait_stopped", "start_new"]
+            );
+        }
+
+        #[test]
+        fn tap_loss_disables_handle_and_captures_activity_under_gate() {
             #[derive(Clone)]
             struct OrderedHandle {
                 events: Arc<Mutex<Vec<&'static str>>>,
@@ -1186,14 +1294,16 @@ mod macos_impl {
             }
 
             if !ax_granted {
-                if let (Some(hotkey), Some(keyboard)) = (
-                    app.try_state::<hotkey_listener::HotkeyListenerState>(),
-                    app.try_state::<keyboard_monitor::KeyboardMonitorState>(),
-                ) {
-                    super::teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
-                    keyboard.stop_tap();
-                    super::wake_watchdog();
+                if let Ok(_recovery) = super::RECOVERY.lock() {
+                    if let (Some(hotkey), Some(keyboard)) = (
+                        app.try_state::<hotkey_listener::HotkeyListenerState>(),
+                        app.try_state::<keyboard_monitor::KeyboardMonitorState>(),
+                    ) {
+                        super::teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
+                        keyboard.stop_tap();
+                    }
                 }
+                super::wake_watchdog();
             } else if let Err(error) = super::ensure_input_monitors_blocking(app.clone()) {
                 log::warn!("[permission-health] Monitor recovery failed: {error}");
             }
@@ -1292,15 +1402,17 @@ pub fn get_permission_status<R: Runtime>(app: AppHandle<R>) -> PermissionStatus 
         let microphone = microphone_permission_state();
 
         if accessibility == PermissionState::Denied {
-            if let Some(hotkey) =
-                app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
-            {
-                teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
-            }
-            if let Some(keyboard) =
-                app.try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
-            {
-                keyboard.stop_tap();
+            if let Ok(_recovery) = RECOVERY.try_lock() {
+                if let Some(hotkey) =
+                    app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
+                {
+                    teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
+                }
+                if let Some(keyboard) =
+                    app.try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
+                {
+                    keyboard.stop_tap();
+                }
             }
             wake_watchdog();
         }
@@ -1358,19 +1470,23 @@ pub(crate) fn ensure_input_monitors_blocking<R: Runtime>(app: AppHandle<R>) -> R
         let hotkey = app.state::<crate::plugins::hotkey_listener::HotkeyListenerState>();
         let keyboard = app.state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>();
 
-        if !hotkey.tap_ready() {
-            if hotkey.has_unhealthy_tap() {
-                teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
-            } else {
-                hotkey.prepare_tap_recovery();
-            }
-        }
-
-        lifecycle::ensure_pair(
+        lifecycle::ensure_pair_with_unhealthy_hooks(
             &hotkey.tap_slot(),
-            |ticket| crate::plugins::hotkey_listener::start_event_tap(app.clone(), ticket),
+            |ticket| {
+                // Only runs after any previous tap has finished draining (exited);
+                // reset key state under the gate right before starting the new tap.
+                let _gate = hotkey
+                    .tap_event_gate()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                hotkey.prepare_tap_recovery();
+                drop(_gate);
+                crate::plugins::hotkey_listener::start_event_tap(app.clone(), ticket)
+            },
+            || teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap()),
             &keyboard.tap_slot(),
             |ticket| crate::plugins::keyboard_monitor::start_event_tap(app.clone(), ticket),
+            || keyboard.stop_tap(),
         )
     }
 
