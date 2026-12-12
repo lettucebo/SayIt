@@ -9,6 +9,7 @@ pub mod hotkey_listener;
 pub mod hud_window;
 pub mod keyboard_monitor;
 pub mod logging;
+pub mod permission_health;
 pub mod secret_store;
 pub mod sound_feedback;
 pub mod text_field_reader;

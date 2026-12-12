@@ -23,9 +23,26 @@ struct QualityMonitorResultPayload {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct CorrectionMonitorResultPayload {
+    session_id: String,
     any_key_pressed: bool,
     enter_pressed: bool,
     idle_timeout: bool,
+}
+
+#[derive(Clone)]
+pub struct CorrectionSession {
+    sequence: u64,
+    id: Arc<str>,
+    cancel_token: Arc<AtomicBool>,
+    any_key_pressed: Arc<AtomicBool>,
+    enter_pressed: Arc<AtomicBool>,
+    last_key_time: Arc<Mutex<Instant>>,
+}
+
+#[derive(Default)]
+pub struct CorrectionSessionState {
+    highest_sequence: u64,
+    active: Option<CorrectionSession>,
 }
 
 pub struct KeyboardMonitorState {
@@ -36,10 +53,25 @@ pub struct KeyboardMonitorState {
 
     // Correction monitor state (new, fully independent)
     pub correction_monitoring: Arc<AtomicBool>,
-    pub correction_any_key_pressed: Arc<AtomicBool>,
-    pub correction_enter_pressed: Arc<AtomicBool>,
-    pub correction_last_key_time: Arc<Mutex<Instant>>,
-    pub correction_cancel_token: Arc<AtomicBool>,
+    pub correction_session: Arc<Mutex<CorrectionSessionState>>,
+    #[cfg(target_os = "macos")]
+    tap: crate::plugins::permission_health::lifecycle::Slot<
+        crate::plugins::permission_health::RunLoopStopper,
+    >,
+}
+
+impl Clone for KeyboardMonitorState {
+    fn clone(&self) -> Self {
+        Self {
+            is_monitoring: self.is_monitoring.clone(),
+            was_modified: self.was_modified.clone(),
+            cancel_token: self.cancel_token.clone(),
+            correction_monitoring: self.correction_monitoring.clone(),
+            correction_session: self.correction_session.clone(),
+            #[cfg(target_os = "macos")]
+            tap: self.tap.clone(),
+        }
+    }
 }
 
 impl KeyboardMonitorState {
@@ -47,38 +79,17 @@ impl KeyboardMonitorState {
         let is_monitoring = Arc::new(AtomicBool::new(false));
         let was_modified = Arc::new(AtomicBool::new(false));
         let correction_monitoring = Arc::new(AtomicBool::new(false));
-        let correction_any_key_pressed = Arc::new(AtomicBool::new(false));
-        let correction_enter_pressed = Arc::new(AtomicBool::new(false));
-        let correction_last_key_time = Arc::new(Mutex::new(Instant::now()));
-
-        // 啟動持久的平台鍵盤監聽器（建立一次，永不銷毀）
-        // 靠 is_monitoring / correction_monitoring flag 控制是否處理事件
-        // 避免每次轉錄重新建立/銷毀 CGEventTap — 這是幽靈 Enter 的根因
-        #[cfg(target_os = "macos")]
-        {
-            let m = is_monitoring.clone();
-            let w = was_modified.clone();
-            let cm = correction_monitoring.clone();
-            let cak = correction_any_key_pressed.clone();
-            let cep = correction_enter_pressed.clone();
-            let clkt = correction_last_key_time.clone();
-            std::thread::Builder::new()
-                .name("keyboard-monitor".to_string())
-                .spawn(move || run_persistent_event_tap(m, w, cm, cak, cep, clkt))
-                .ok();
-        }
+        let correction_session = Arc::new(Mutex::new(CorrectionSessionState::default()));
 
         #[cfg(target_os = "windows")]
         {
             let m = is_monitoring.clone();
             let w = was_modified.clone();
             let cm = correction_monitoring.clone();
-            let cak = correction_any_key_pressed.clone();
-            let cep = correction_enter_pressed.clone();
-            let clkt = correction_last_key_time.clone();
+            let cs = correction_session.clone();
             std::thread::Builder::new()
                 .name("keyboard-monitor".to_string())
-                .spawn(move || run_persistent_hook(m, w, cm, cak, cep, clkt))
+                .spawn(move || run_persistent_hook(m, w, cm, cs))
                 .ok();
         }
 
@@ -90,10 +101,9 @@ impl KeyboardMonitorState {
             was_modified,
             cancel_token: Arc::new(AtomicBool::new(false)),
             correction_monitoring,
-            correction_any_key_pressed,
-            correction_enter_pressed,
-            correction_last_key_time,
-            correction_cancel_token: Arc::new(AtomicBool::new(false)),
+            correction_session,
+            #[cfg(target_os = "macos")]
+            tap: crate::plugins::permission_health::lifecycle::Slot::new(),
         }
     }
 
@@ -101,9 +111,33 @@ impl KeyboardMonitorState {
         if self.is_monitoring.load(Ordering::SeqCst) {
             self.cancel_token.store(true, Ordering::SeqCst);
         }
-        if self.correction_monitoring.load(Ordering::SeqCst) {
-            self.correction_cancel_token.store(true, Ordering::SeqCst);
+        if let Ok(mut state) = self.correction_session.lock() {
+            if let Some(session) = state.active.as_ref() {
+                session.cancel_token.store(true, Ordering::SeqCst);
+            }
+            state.active = None;
         }
+        #[cfg(target_os = "macos")]
+        self.tap.stop();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tap_slot(
+        &self,
+    ) -> crate::plugins::permission_health::lifecycle::Slot<
+        crate::plugins::permission_health::RunLoopStopper,
+    > {
+        self.tap.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tap_ready(&self) -> bool {
+        self.tap.ready()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stop_tap(&self) {
+        self.tap.stop();
     }
 }
 
@@ -132,11 +166,13 @@ fn emit_quality_result<R: Runtime>(app_handle: &AppHandle<R>, was_modified: bool
 
 fn emit_correction_result<R: Runtime>(
     app_handle: &AppHandle<R>,
+    session_id: &str,
     any_key_pressed: bool,
     enter_pressed: bool,
     idle_timeout: bool,
 ) {
     let payload = CorrectionMonitorResultPayload {
+        session_id: session_id.to_string(),
         any_key_pressed,
         enter_pressed,
         idle_timeout,
@@ -159,76 +195,167 @@ mod macos_keycodes {
 }
 
 #[cfg(target_os = "macos")]
-fn run_persistent_event_tap(
-    is_monitoring: Arc<AtomicBool>,
-    was_modified: Arc<AtomicBool>,
-    correction_monitoring: Arc<AtomicBool>,
-    correction_any_key_pressed: Arc<AtomicBool>,
-    correction_enter_pressed: Arc<AtomicBool>,
-    correction_last_key_time: Arc<Mutex<Instant>>,
-) {
-    use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+pub(crate) fn start_event_tap<R: Runtime>(
+    app: AppHandle<R>,
+    ticket: crate::plugins::permission_health::lifecycle::Ticket<
+        crate::plugins::permission_health::RunLoopStopper,
+    >,
+) -> Result<(), String> {
+    use core_foundation::runloop::{kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFRunLoop};
     use core_graphics::event::{
-        CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
+        CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
     };
 
-    let tap_result = CGEventTap::new(
-        CGEventTapLocation::Session,
-        CGEventTapPlacement::HeadInsertEventTap,
-        CGEventTapOptions::ListenOnly,
-        vec![CGEventType::KeyDown],
-        move |_proxy, _event_type, event| {
-            let keycode = event
-                .get_integer_value_field(core_graphics::event::EventField::KEYBOARD_EVENT_KEYCODE)
-                as u16;
+    let state = app.state::<KeyboardMonitorState>().inner().clone();
+    let is_monitoring = state.is_monitoring.clone();
+    let was_modified = state.was_modified.clone();
+    let correction_monitoring = state.correction_monitoring.clone();
+    let correction_session = state.correction_session.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let callback_cancelled = cancelled.clone();
+    let callback_ticket = ticket.clone();
 
-            // Quality monitor logic (unchanged)
-            if is_monitoring.load(Ordering::SeqCst)
-                && (keycode == macos_keycodes::BACKSPACE || keycode == macos_keycodes::DELETE)
-            {
-                was_modified.store(true, Ordering::SeqCst);
-                #[cfg(debug_assertions)]
-                log::info!("[keyboard-monitor] Quality: detected modify key: keycode={keycode}");
+    std::thread::Builder::new()
+        .name("keyboard-monitor".to_string())
+        .spawn(move || {
+            let _worker_exit = ticket.worker_guard();
+            if ticket.start_cancelled() {
+                return;
             }
+            let tap_result = crate::plugins::permission_health::RawEventTap::new(
+                CGEventTapLocation::Session,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::ListenOnly,
+                vec![CGEventType::KeyDown],
+                move |_proxy, event_type, event| {
+                    if matches!(
+                        event_type,
+                        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+                    ) {
+                        callback_ticket.disabled();
+                        crate::plugins::permission_health::wake_watchdog();
+                        return;
+                    }
+                    if callback_cancelled.load(Ordering::Acquire) || !callback_ticket.is_current() {
+                        return;
+                    }
 
-            // Correction monitor logic (independent)
-            if correction_monitoring.load(Ordering::SeqCst) {
-                correction_any_key_pressed.store(true, Ordering::SeqCst);
-                if let Ok(mut t) = correction_last_key_time.lock() {
-                    *t = Instant::now();
-                }
-                if keycode == macos_keycodes::ENTER || keycode == macos_keycodes::KEYPAD_ENTER {
-                    correction_enter_pressed.store(true, Ordering::SeqCst);
-                    #[cfg(debug_assertions)]
-                    log::info!("[keyboard-monitor] Correction: detected Enter key");
-                }
-            }
+                    let keycode = crate::plugins::permission_health::raw_event_integer(
+                        event,
+                        core_graphics::event::EventField::KEYBOARD_EVENT_KEYCODE,
+                    ) as u16;
 
-            None
-        },
-    );
+                    // Quality monitor logic (unchanged)
+                    if is_monitoring.load(Ordering::SeqCst)
+                        && (keycode == macos_keycodes::BACKSPACE
+                            || keycode == macos_keycodes::DELETE)
+                    {
+                        was_modified.store(true, Ordering::SeqCst);
+                        #[cfg(debug_assertions)]
+                        log::info!(
+                            "[keyboard-monitor] Quality: detected modify key: keycode={keycode}"
+                        );
+                    }
 
-    match tap_result {
-        Ok(tap) => {
-            log::info!("[keyboard-monitor] Persistent CGEventTap created");
-            unsafe {
-                let loop_source = tap
-                    .mach_port
-                    .create_runloop_source(0)
-                    .expect("Failed to create runloop source");
-                let run_loop = CFRunLoop::get_current();
-                run_loop.add_source(&loop_source, kCFRunLoopCommonModes);
-                tap.enable();
-                CFRunLoop::run_current();
-                log::info!("[keyboard-monitor] Persistent CGEventTap stopped");
-            }
-        }
-        Err(()) => {
-            log::error!(
-                "[keyboard-monitor] Failed to create CGEventTap (no Accessibility permission?)"
+                    // Correction monitor logic (independent)
+                    if correction_monitoring.load(Ordering::SeqCst) {
+                        if let Ok(current) = correction_session.lock() {
+                            if let Some(session) = current.active.as_ref() {
+                                session.any_key_pressed.store(true, Ordering::SeqCst);
+                                if let Ok(mut t) = session.last_key_time.lock() {
+                                    *t = Instant::now();
+                                }
+                                if keycode == macos_keycodes::ENTER
+                                    || keycode == macos_keycodes::KEYPAD_ENTER
+                                {
+                                    session.enter_pressed.store(true, Ordering::SeqCst);
+                                    #[cfg(debug_assertions)]
+                                    log::info!("[keyboard-monitor] Correction: detected Enter key");
+                                }
+                            }
+                        }
+                    }
+                },
             );
-        }
-    }
+
+            match tap_result {
+                Ok(tap) => {
+                    if ticket.start_cancelled() {
+                        return;
+                    }
+                    log::info!("[keyboard-monitor] Persistent CGEventTap created");
+                    unsafe {
+                        let loop_source = match tap.mach_port.create_runloop_source(0) {
+                            Ok(source) => source,
+                            Err(_) => {
+                                ticket.fail("Failed to create keyboard runloop source");
+                                return;
+                            }
+                        };
+                        let run_loop = CFRunLoop::get_current();
+                        run_loop.add_source(&loop_source, kCFRunLoopCommonModes);
+                        tap.enable();
+                        let exited = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                        let stopper = crate::plugins::permission_health::RunLoopStopper::new(
+                            cancelled.clone(),
+                            exited.clone(),
+                            run_loop.clone(),
+                            &tap.mach_port,
+                        );
+                        if let Err(error) = ticket.publish(stopper) {
+                            run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
+                            tap.invalidate();
+                            drop(loop_source);
+                            drop(tap);
+                            if let Ok(mut exited) = exited.0.lock() {
+                                *exited = true;
+                            }
+                            exited.1.notify_all();
+                            ticket.finish();
+                            log::error!("[keyboard-monitor] Failed to publish tap: {error}");
+                            return;
+                        }
+                        let mut lost = false;
+                        while !cancelled.load(Ordering::Acquire) {
+                            let result = CFRunLoop::run_in_mode(
+                                kCFRunLoopDefaultMode,
+                                Duration::from_millis(250),
+                                false,
+                            );
+                            if matches!(
+                                result,
+                                core_foundation::runloop::CFRunLoopRunResult::Finished
+                            ) || !tap.is_alive()
+                            {
+                                lost = true;
+                                cancelled.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        if lost {
+                            ticket.disabled();
+                            crate::plugins::permission_health::wake_watchdog();
+                        }
+                        run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
+                        tap.invalidate();
+                        drop(loop_source);
+                        drop(tap);
+                        if let Ok(mut exited) = exited.0.lock() {
+                            *exited = true;
+                        }
+                        exited.1.notify_all();
+                        ticket.finish();
+                        log::info!("[keyboard-monitor] Persistent CGEventTap stopped");
+                    }
+                }
+                Err(()) => {
+                    ticket.fail("Failed to create keyboard CGEventTap");
+                    log::error!("[keyboard-monitor] Failed to create CGEventTap (no permission?)");
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| format!("Failed to spawn keyboard monitor: {error}"))
 }
 
 // ========== Windows: Persistent Keyboard Hook ==========
@@ -238,9 +365,7 @@ fn run_persistent_hook(
     is_monitoring: Arc<AtomicBool>,
     was_modified: Arc<AtomicBool>,
     correction_monitoring: Arc<AtomicBool>,
-    correction_any_key_pressed: Arc<AtomicBool>,
-    correction_enter_pressed: Arc<AtomicBool>,
-    correction_last_key_time: Arc<Mutex<Instant>>,
+    correction_session: Arc<Mutex<CorrectionSessionState>>,
 ) {
     use std::sync::OnceLock;
 
@@ -252,9 +377,7 @@ fn run_persistent_hook(
         is_monitoring: Arc<AtomicBool>,
         was_modified: Arc<AtomicBool>,
         correction_monitoring: Arc<AtomicBool>,
-        correction_any_key_pressed: Arc<AtomicBool>,
-        correction_enter_pressed: Arc<AtomicBool>,
-        correction_last_key_time: Arc<Mutex<Instant>>,
+        correction_session: Arc<Mutex<CorrectionSessionState>>,
     }
 
     static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
@@ -262,9 +385,7 @@ fn run_persistent_hook(
         is_monitoring,
         was_modified,
         correction_monitoring,
-        correction_any_key_pressed,
-        correction_enter_pressed,
-        correction_last_key_time,
+        correction_session,
     });
 
     unsafe extern "system" fn hook_proc(
@@ -294,16 +415,18 @@ fn run_persistent_hook(
 
                     // Correction monitor logic (independent)
                     if state.correction_monitoring.load(Ordering::SeqCst) {
-                        state
-                            .correction_any_key_pressed
-                            .store(true, Ordering::SeqCst);
-                        if let Ok(mut t) = state.correction_last_key_time.lock() {
-                            *t = Instant::now();
-                        }
-                        if kbd.vkCode == VK_RETURN {
-                            state.correction_enter_pressed.store(true, Ordering::SeqCst);
-                            #[cfg(debug_assertions)]
-                            log::info!("[keyboard-monitor] Correction: detected Enter key");
+                        if let Ok(current) = state.correction_session.lock() {
+                            if let Some(session) = current.active.as_ref() {
+                                session.any_key_pressed.store(true, Ordering::SeqCst);
+                                if let Ok(mut t) = session.last_key_time.lock() {
+                                    *t = Instant::now();
+                                }
+                                if kbd.vkCode == VK_RETURN {
+                                    session.enter_pressed.store(true, Ordering::SeqCst);
+                                    #[cfg(debug_assertions)]
+                                    log::info!("[keyboard-monitor] Correction: detected Enter key");
+                                }
+                            }
                         }
                     }
                 }
@@ -377,47 +500,95 @@ pub fn start_quality_monitor<R: Runtime>(app: AppHandle<R>) {
     });
 }
 
-#[tauri::command]
-pub fn start_correction_monitor<R: Runtime>(app: AppHandle<R>) {
+#[tauri::command(async)]
+pub async fn start_correction_monitor<R: Runtime>(
+    app: AppHandle<R>,
+    session_id: String,
+    session_sequence: u64,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        crate::plugins::permission_health::ensure_input_monitors_blocking(app.clone())?;
+        start_correction_session(app, session_id, session_sequence)?;
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Correction monitor task failed: {error}"))?
+}
+
+fn start_correction_session<R: Runtime>(
+    app: AppHandle<R>,
+    session_id: String,
+    session_sequence: u64,
+) -> Result<(), String> {
     let state = app.state::<KeyboardMonitorState>();
-
-    // 若已有 correction 監控進行中，先取消
-    if state.correction_monitoring.load(Ordering::SeqCst) {
-        #[cfg(debug_assertions)]
-        log::info!("[keyboard-monitor] Cancelling previous correction monitor session");
-        state.correction_cancel_token.store(true, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(150));
+    let session = CorrectionSession {
+        sequence: session_sequence,
+        id: Arc::from(session_id),
+        cancel_token: Arc::new(AtomicBool::new(false)),
+        any_key_pressed: Arc::new(AtomicBool::new(false)),
+        enter_pressed: Arc::new(AtomicBool::new(false)),
+        last_key_time: Arc::new(Mutex::new(Instant::now())),
+    };
+    if let Ok(mut current) = state.correction_session.lock() {
+        if current.highest_sequence >= session_sequence {
+            return Err("Stale correction monitor session".to_string());
+        }
+        if let Some(previous) = current.active.as_ref() {
+            previous.cancel_token.store(true, Ordering::SeqCst);
+        }
+        current.highest_sequence = session_sequence;
+        current.active = Some(session.clone());
+    } else {
+        return Err("Correction monitor session lock poisoned".to_string());
     }
 
-    // 重置所有 correction state
-    state
-        .correction_any_key_pressed
-        .store(false, Ordering::SeqCst);
-    state
-        .correction_enter_pressed
-        .store(false, Ordering::SeqCst);
-    if let Ok(mut t) = state.correction_last_key_time.lock() {
-        *t = Instant::now();
-    }
     state.correction_monitoring.store(true, Ordering::SeqCst);
-    state.correction_cancel_token.store(false, Ordering::SeqCst);
 
     #[cfg(debug_assertions)]
     log::info!("[keyboard-monitor] Starting correction monitor");
 
     let correction_monitoring = state.correction_monitoring.clone();
-    let any_key_pressed = state.correction_any_key_pressed.clone();
-    let enter_pressed = state.correction_enter_pressed.clone();
-    let last_key_time = state.correction_last_key_time.clone();
-    let cancel_token = state.correction_cancel_token.clone();
+    let any_key_pressed = session.any_key_pressed.clone();
+    let enter_pressed = session.enter_pressed.clone();
+    let last_key_time = session.last_key_time.clone();
+    let cancel_token = session.cancel_token.clone();
+    let correction_session = state.correction_session.clone();
+    let result_session_id = session.id.to_string();
 
     std::thread::spawn(move || {
         let phase1_start = Instant::now();
+        let session_is_current = || {
+            correction_session
+                .lock()
+                .map(|current| {
+                    current.active.as_ref().is_some_and(|active| {
+                        active.sequence == session.sequence && active.id == session.id
+                    })
+                })
+                .unwrap_or(false)
+        };
+        let finish_session = || {
+            let Ok(mut current) = correction_session.lock() else {
+                return false;
+            };
+            if current.active.as_ref().is_some_and(|active| {
+                active.sequence == session.sequence && active.id == session.id
+            }) {
+                current.active = None;
+                correction_monitoring.store(false, Ordering::SeqCst);
+                true
+            } else {
+                false
+            }
+        };
 
         // Phase 1: 等待首次按鍵，最長 CORRECTION_PHASE1_TIMEOUT_MS
         loop {
             if cancel_token.load(Ordering::SeqCst) {
-                correction_monitoring.store(false, Ordering::SeqCst);
+                finish_session();
+                return;
+            }
+            if !session_is_current() {
                 return;
             }
 
@@ -430,8 +601,9 @@ pub fn start_correction_monitor<R: Runtime>(app: AppHandle<R>) {
 
             if phase1_start.elapsed() >= Duration::from_millis(CORRECTION_PHASE1_TIMEOUT_MS) {
                 // Phase 1 timeout：使用者沒按任何鍵
-                correction_monitoring.store(false, Ordering::SeqCst);
-                emit_correction_result(&app, false, false, false);
+                if finish_session() {
+                    emit_correction_result(&app, &result_session_id, false, false, false);
+                }
                 return;
             }
 
@@ -443,7 +615,10 @@ pub fn start_correction_monitor<R: Runtime>(app: AppHandle<R>) {
 
         loop {
             if cancel_token.load(Ordering::SeqCst) {
-                correction_monitoring.store(false, Ordering::SeqCst);
+                finish_session();
+                return;
+            }
+            if !session_is_current() {
                 return;
             }
 
@@ -461,7 +636,10 @@ pub fn start_correction_monitor<R: Runtime>(app: AppHandle<R>) {
                 let mut ime_followup = false;
                 while enter_time.elapsed() < Duration::from_millis(CORRECTION_ENTER_DEBOUNCE_MS) {
                     if cancel_token.load(Ordering::SeqCst) {
-                        correction_monitoring.store(false, Ordering::SeqCst);
+                        finish_session();
+                        return;
+                    }
+                    if !session_is_current() {
                         return;
                     }
                     // 檢查 debounce 期間是否有新按鍵（last_key_time 比 Enter 時更新）
@@ -484,8 +662,9 @@ pub fn start_correction_monitor<R: Runtime>(app: AppHandle<R>) {
                 // debounce 期間無新按鍵 → 真正的 Enter 送出
                 #[cfg(debug_assertions)]
                 log::info!("[keyboard-monitor] Correction: Enter confirmed (real send)");
-                correction_monitoring.store(false, Ordering::SeqCst);
-                emit_correction_result(&app, true, true, false);
+                if finish_session() {
+                    emit_correction_result(&app, &result_session_id, true, true, false);
+                }
                 return;
             }
 
@@ -496,21 +675,29 @@ pub fn start_correction_monitor<R: Runtime>(app: AppHandle<R>) {
                 Duration::from_secs(0)
             };
             if idle_duration >= Duration::from_millis(CORRECTION_IDLE_TIMEOUT_MS) {
-                correction_monitoring.store(false, Ordering::SeqCst);
-                emit_correction_result(&app, true, false, true);
+                if finish_session() {
+                    emit_correction_result(&app, &result_session_id, true, false, true);
+                }
                 return;
             }
 
             // 硬上限 15 秒
             if phase2_start.elapsed() >= Duration::from_millis(CORRECTION_HARD_LIMIT_MS) {
-                correction_monitoring.store(false, Ordering::SeqCst);
-                emit_correction_result(&app, true, false, false);
+                if finish_session() {
+                    emit_correction_result(&app, &result_session_id, true, false, false);
+                }
                 return;
             }
 
             std::thread::sleep(Duration::from_millis(CANCEL_CHECK_INTERVAL_MS));
         }
     });
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn keyboard_tap_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.state::<KeyboardMonitorState>().tap_ready()
 }
 
 // ========== Tests ==========
@@ -526,9 +713,7 @@ mod tests {
         assert!(!state.was_modified.load(Ordering::SeqCst));
         assert!(!state.cancel_token.load(Ordering::SeqCst));
         assert!(!state.correction_monitoring.load(Ordering::SeqCst));
-        assert!(!state.correction_any_key_pressed.load(Ordering::SeqCst));
-        assert!(!state.correction_enter_pressed.load(Ordering::SeqCst));
-        assert!(!state.correction_cancel_token.load(Ordering::SeqCst));
+        assert!(state.correction_session.lock().unwrap().active.is_none());
     }
 
     #[test]
@@ -591,14 +776,16 @@ mod tests {
 
         // correction monitor state should be independent
         assert!(!state.correction_monitoring.load(Ordering::SeqCst));
-        assert!(!state.correction_any_key_pressed.load(Ordering::SeqCst));
-        assert!(!state.correction_enter_pressed.load(Ordering::SeqCst));
-
-        // Start correction monitor
         state.correction_monitoring.store(true, Ordering::SeqCst);
-        state
-            .correction_any_key_pressed
-            .store(true, Ordering::SeqCst);
+        let session = CorrectionSession {
+            sequence: 1,
+            id: Arc::from("test-session"),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+            any_key_pressed: Arc::new(AtomicBool::new(false)),
+            enter_pressed: Arc::new(AtomicBool::new(false)),
+            last_key_time: Arc::new(Mutex::new(Instant::now())),
+        };
+        state.correction_session.lock().unwrap().active = Some(session);
 
         // quality monitor state should remain unchanged
         assert!(state.is_monitoring.load(Ordering::SeqCst));
@@ -610,10 +797,20 @@ mod tests {
         let state = KeyboardMonitorState::new();
         state.correction_monitoring.store(true, Ordering::SeqCst);
         state.is_monitoring.store(true, Ordering::SeqCst);
+        let cancel_token = Arc::new(AtomicBool::new(false));
+        state.correction_session.lock().unwrap().active = Some(CorrectionSession {
+            sequence: 1,
+            id: Arc::from("test-session"),
+            cancel_token: cancel_token.clone(),
+            any_key_pressed: Arc::new(AtomicBool::new(false)),
+            enter_pressed: Arc::new(AtomicBool::new(false)),
+            last_key_time: Arc::new(Mutex::new(Instant::now())),
+        });
 
         state.shutdown();
 
         assert!(state.cancel_token.load(Ordering::SeqCst));
-        assert!(state.correction_cancel_token.load(Ordering::SeqCst));
+        assert!(cancel_token.load(Ordering::SeqCst));
+        assert!(state.correction_session.lock().unwrap().active.is_none());
     }
 }

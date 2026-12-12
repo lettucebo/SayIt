@@ -614,6 +614,75 @@
     "noAiSuggestionsEnabled": "智慧字典學習已啟用，當你修正轉錄文字時系統會自動學習新詞",
     "importHint": "要從其他工具（如 Typeless）遷移嗎？請至「設定 → 備份與還原」匯入詞表（.txt/.csv/.json）。"
   },
+  "permissionHealth": {
+    "title": "權限與就緒狀態",
+    "description": "檢查語音輸入與修正學習所需的系統權限及服務設定。",
+    "sidebarAlert": "有 {count} 項設定需要處理",
+    "optional": "可選功能",
+    "columns": {
+      "item": "項目",
+      "status": "狀態",
+      "action": "操作"
+    },
+    "states": {
+      "granted": "已允許",
+      "denied": "已封鎖",
+      "notDetermined": "尚未決定",
+      "restricted": "受限制",
+      "unknown": "無法判定",
+      "notApplicable": "不適用",
+      "ready": "就緒",
+      "missing": "尚未設定",
+      "enabled": "已啟用",
+      "disabled": "已停用",
+      "monitorsMissing": "輸入監聽尚未啟動"
+    },
+    "rows": {
+      "accessibility": {
+        "title": "輔助使用",
+        "description": "允許全域快捷鍵與錄音中斷保護。"
+      },
+      "inputMonitoring": {
+        "title": "輸入監控",
+        "description": "允許 SayIt 監聽指定的觸發鍵。"
+      },
+      "microphone": {
+        "title": "麥克風",
+        "description": "允許 SayIt 錄下語音並進行轉錄。"
+      },
+      "monitors": {
+        "title": "輸入監聽",
+        "description": "啟動全域快捷鍵與鍵盤修正監聽。"
+      },
+      "transcriptionKey": {
+        "title": "語音轉錄連線",
+        "description": "支援 Groq、Azure、Gemini 與 Microsoft MAI。"
+      },
+      "dictionary": {
+        "title": "智慧字典",
+        "description": "可選擇從你修正的文字中學習詞彙。"
+      },
+      "apiKey": {
+        "title": "文字整理連線",
+        "description": "可選擇使用 Groq、OpenAI、Anthropic、Gemini 或 Azure 整理文字。"
+      }
+    },
+    "actions": {
+      "retry": "重試",
+      "openSettings": "開啟系統設定",
+      "configure": "前往設定"
+    },
+    "recoverySuccess": "輸入監聽已啟動。",
+    "recoveryFailed": "輸入監聽仍未就緒，請檢查系統權限後再試。",
+    "recoveryFailedMac": "監聽仍未就緒，請重新開啟 SayIt；若剛更新版本，請於系統設定移除並重新加入 SayIt。",
+    "microphoneDenied": "麥克風權限已封鎖。請在隱私權與安全性設定中允許 SayIt，再試一次。",
+    "windowsMicrophone": "Windows 已封鎖麥克風存取。請允許傳統型桌面應用程式及 SayIt 使用麥克風，再試一次。",
+    "dictionary": {
+      "accessibilityDenied": "智慧字典的修正偵測需要輔助使用權限。",
+      "inputMonitoringDenied": "智慧字典的修正偵測需要輸入監控權限。",
+      "monitorsNotReady": "輸入監聽仍在啟動中，背景自動恢復會持續重試。"
+    }
+  },
   "accessibility": {
     "title": "需要輔助使用權限",
     "description": "SayIt 需要「輔助使用」權限來監聽全域快捷鍵。若未授權，快捷鍵功能將無法使用。",

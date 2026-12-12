@@ -1,12 +1,10 @@
 <script setup lang="ts">
-import { invoke } from "@tauri-apps/api/core";
-import { nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { nextTick, onScopeDispose, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { Button } from "@/components/ui/button";
 import { captureError } from "@/lib/sentry";
 import { ShieldCheck, ExternalLink } from "lucide-vue-next";
-
-const PERMISSION_CHECK_INTERVAL_MS = 2000;
+import { usePermissionStatusStore } from "@/stores/usePermissionStatusStore";
 
 const props = defineProps<{
   visible: boolean;
@@ -21,46 +19,26 @@ const primaryButtonRef = ref<InstanceType<typeof Button> | null>(null);
 const isReinitializing = ref(false);
 const reinitializeError = ref<string | null>(null);
 const { t } = useI18n();
+const permissionStore = usePermissionStatusStore();
+const unsubscribePermissionStore = permissionStore.subscribe();
+onScopeDispose(unsubscribePermissionStore);
 const stepKeyList = [
   "accessibility.step1",
   "accessibility.step2",
   "accessibility.step3",
 ] as const;
 
-let pollingTimer: ReturnType<typeof setInterval> | null = null;
-
-function startPermissionPolling() {
-  stopPermissionPolling();
-  pollingTimer = setInterval(async () => {
-    if (isReinitializing.value) return;
-    try {
-      const hasPermission = await invoke<boolean>(
-        "check_accessibility_permission_command",
-      );
-      if (hasPermission) {
-        stopPermissionPolling();
-        await handlePermissionGranted();
-      }
-    } catch (error) {
-      console.error("[accessibility-guide] Permission check failed:", error);
-      captureError(error, { source: "accessibility", step: "check-permission" });
-    }
-  }, PERMISSION_CHECK_INTERVAL_MS);
-}
-
-function stopPermissionPolling() {
-  if (pollingTimer !== null) {
-    clearInterval(pollingTimer);
-    pollingTimer = null;
-  }
-}
-
 async function handlePermissionGranted() {
+  if (isReinitializing.value) return;
   isReinitializing.value = true;
   reinitializeError.value = null;
   try {
-    await invoke("reinitialize_hotkey_listener");
-    emit("close");
+    const ready = await permissionStore.ensure(true);
+    if (ready) {
+      emit("close");
+    } else {
+      reinitializeError.value = t("accessibility.reinitializeError");
+    }
   } catch (error) {
     console.error("[accessibility-guide] Reinitialize failed:", error);
     captureError(error, { source: "accessibility", step: "reinitialize" });
@@ -71,25 +49,21 @@ async function handlePermissionGranted() {
 }
 
 watch(
-  () => props.visible,
-  (visible) => {
+  [() => props.visible, () => permissionStore.status?.accessibility],
+  ([visible, accessibility]) => {
     if (visible) {
       reinitializeError.value = null;
       nextTick(() => {
         const el = primaryButtonRef.value?.$el as HTMLElement | undefined;
         el?.focus();
       });
-      startPermissionPolling();
-    } else {
-      stopPermissionPolling();
+      if (accessibility === "granted") {
+        void handlePermissionGranted();
+      }
     }
   },
   { immediate: true },
 );
-
-onBeforeUnmount(() => {
-  stopPermissionPolling();
-});
 
 function handleKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") {
@@ -117,7 +91,7 @@ function handleKeydown(event: KeyboardEvent) {
 
 async function handleOpenAccessibilitySettings() {
   try {
-    await invoke("open_accessibility_settings");
+    await permissionStore.openPrivacySettings("accessibility");
   } catch (error) {
     console.error("[accessibility-guide] Failed to open settings:", error);
     captureError(error, { source: "accessibility", step: "open-settings" });

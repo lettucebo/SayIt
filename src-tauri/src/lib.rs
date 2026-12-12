@@ -569,6 +569,9 @@ pub fn run() {
             plugins::hotkey_listener::set_hotkey_capture_active,
             plugins::hotkey_listener::start_hotkey_recording,
             plugins::hotkey_listener::cancel_hotkey_recording,
+            plugins::permission_health::get_permission_status,
+            plugins::permission_health::ensure_input_monitors,
+            plugins::permission_health::open_privacy_settings,
             plugins::keyboard_monitor::start_quality_monitor,
             plugins::keyboard_monitor::start_correction_monitor,
             plugins::text_field_reader::read_focused_text_field,
@@ -643,6 +646,9 @@ pub fn run() {
             // Entra 使用者委派登入：token 快取與 refresh 的單一來源
             // （HUD / Dashboard 兩個 WebView 共用，避免各自輪替 refresh token）
             app.manage(plugins::azure_user_session::AzureUserAuthState::default());
+
+            #[cfg(target_os = "macos")]
+            plugins::permission_health::start_input_monitors(app.handle().clone());
 
             let open_dashboard_item =
                 MenuItem::with_id(app, "open-dashboard", "開啟 Dashboard", true, None::<&str>)?;
@@ -789,6 +795,9 @@ pub fn run() {
                 }
                 tauri::RunEvent::Exit => {
                     log::info!("[app] Exit: starting graceful shutdown...");
+
+                    #[cfg(target_os = "macos")]
+                    plugins::permission_health::stop_watchdog();
 
                     // 1. 恢復系統音量（避免永久靜音）
                     if let Some(state) =

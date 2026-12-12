@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   BookOpen,
+  CircleAlert,
   Download,
   FileText,
   LayoutDashboard,
@@ -31,6 +31,7 @@ import InlineFeedback from "./components/InlineFeedback.vue";
 import { listenToEvent, VOCABULARY_CHANGED } from "./composables/useTauriEvents";
 import { useSettingsStore } from "./stores/useSettingsStore";
 import { useVocabularyStore } from "./stores/useVocabularyStore";
+import { usePermissionHealth } from "./composables/usePermissionHealth";
 import { captureError } from "./lib/sentry";
 import { getDatabaseInitError } from "./lib/database";
 import { getAutoCheckRetryDelayMs } from "./lib/updateRetryPolicy";
@@ -86,6 +87,8 @@ const showAutoInstallDialog = ref(false);
 
 // 升級提示（watch 而非 onMounted，因為 loadSettings 在 mount 之後才執行）
 const settingsStore = useSettingsStore();
+const { count: permissionIssueCount, status: permissionStatus } =
+  usePermissionHealth();
 const showUpgradeNoticeDialog = ref(false);
 const upgradeNoticeItemCount = 3;
 watch(() => settingsStore.showPromptUpgradeNotice, (shouldShow) => {
@@ -294,6 +297,16 @@ const isUpdateBusy = computed(() =>
 
 const vocabularyStore = useVocabularyStore();
 let unlistenVocabularyChanged: UnlistenFn | null = null;
+const isMacOS = navigator.userAgent.includes("Macintosh");
+watch(
+  () => permissionStatus.value?.accessibility,
+  (accessibility) => {
+    if (isMacOS) {
+      showAccessibilityGuide.value = accessibility === "denied";
+    }
+  },
+  { immediate: true },
+);
 
 onMounted(async () => {
   // 更新檢查排在最前面：後面的 await（事件監聽、權限檢查）若拋錯，
@@ -306,22 +319,6 @@ onMounted(async () => {
     void vocabularyStore.fetchTermList();
   });
 
-  // macOS 無障礙權限檢查
-  const isMacOS = navigator.userAgent.includes("Macintosh");
-  if (isMacOS) {
-    try {
-      const hasAccessibilityPermission = await invoke<boolean>(
-        "check_accessibility_permission_command",
-      );
-      showAccessibilityGuide.value = !hasAccessibilityPermission;
-    } catch (error) {
-      console.error(
-        "[main-window] Failed to check accessibility permission:",
-        error,
-      );
-      captureError(error, { source: "accessibility", step: "check-permission" });
-    }
-  }
 });
 
 onUnmounted(() => {
@@ -365,6 +362,21 @@ onUnmounted(() => {
         </SidebarGroup>
       </SidebarContent>
       <SidebarFooter class="border-t border-sidebar-border px-4 py-2">
+        <Button
+          v-if="permissionIssueCount > 0"
+          as-child
+          variant="outline"
+          size="sm"
+          class="mb-2 w-full justify-start border-warning/40 text-warning hover:bg-warning/10 hover:text-warning"
+        >
+          <RouterLink
+            to="/settings?section=general#permission-health"
+            data-testid="sidebar-permission-alert"
+          >
+            <CircleAlert class="h-3.5 w-3.5" />
+            {{ $t("permissionHealth.sidebarAlert", { count: permissionIssueCount }) }}
+          </RouterLink>
+        </Button>
         <div class="flex items-center justify-between">
           <span
             data-testid="app-version"

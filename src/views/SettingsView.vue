@@ -171,6 +171,7 @@ import SettingsAudioInput from "../components/settings/SettingsAudioInput.vue";
 import ConnectionTestButton from "../components/ConnectionTestButton.vue";
 import ExternalLink from "../components/ExternalLink.vue";
 import InlineFeedback from "../components/InlineFeedback.vue";
+import PermissionHealthCard from "../components/PermissionHealthCard.vue";
 import SettingsActionRow from "../components/SettingsActionRow.vue";
 import SettingsControlRow from "../components/SettingsControlRow.vue";
 import {
@@ -209,10 +210,18 @@ const transcriptionConnection = computed<ConnectionProvider>(() =>
     : settingsStore.transcriptionProviderGroup,
 );
 
-async function revealSettingsBrand() {
+async function revealSettingsTarget() {
   await nextTick();
+  if (route.path !== "/settings") return;
+  const hashTarget =
+    route.hash.startsWith("#") && route.hash.length > 1
+      ? route.hash.slice(1)
+      : "";
+  if (hashTarget && settingsStore.isSettingsLoaded) {
+    document.getElementById(hashTarget)?.scrollIntoView({ block: "start" });
+    return;
+  }
   if (
-    route.path !== "/settings" ||
     route.query.section !== undefined ||
     route.query.connection !== undefined ||
     route.query.workflow !== undefined
@@ -222,7 +231,7 @@ async function revealSettingsBrand() {
 
 const removeSettingsNavigationHook = router.afterEach((_to, _from, failure) => {
   if (!failure || isNavigationFailure(failure, NavigationFailureType.duplicated)) {
-    void revealSettingsBrand();
+    void revealSettingsTarget();
   }
 });
 
@@ -2530,6 +2539,7 @@ watch(
     if (loaded) {
       resyncLocalInputsFromStore();
       void tryAutoLoadAzureDeployments();
+      void revealSettingsTarget();
     }
   },
 );
@@ -2550,7 +2560,7 @@ watch([activeSection, isAzureConnectionDirty], () => {
 });
 
 onMounted(async () => {
-  void revealSettingsBrand();
+  void revealSettingsTarget();
   await replacementStore.ensureLoaded();
   selectedPromptMode.value = settingsStore.promptMode;
   promptInput.value = settingsStore.getAiPrompt();
@@ -4339,6 +4349,7 @@ onBeforeUnmount(() => {
         </Card>
       </section>
       <section v-if="activeSection === 'general'" data-testid="settings-section-general" class="min-w-0 space-y-6" :aria-label="$t('settings.organization.general')">
+        <PermissionHealthCard />
         <!-- 快捷鍵設定 -->
         <Card>
           <CardHeader class="border-b border-border">

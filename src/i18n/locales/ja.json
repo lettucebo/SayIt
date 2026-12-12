@@ -614,6 +614,46 @@
     "noAiSuggestionsEnabled": "スマート辞書学習は有効です。文字起こしを修正すると、新しい用語が自動的に学習されます",
     "importHint": "他のツール（Typeless など）から移行しますか？「設定 → バックアップと復元」から単語リスト（.txt/.csv/.json）をインポートできます。"
   },
+  "permissionHealth": {
+    "title": "権限と準備状況",
+    "description": "音声入力と修正学習に必要なシステム権限とサービス設定を確認します。",
+    "sidebarAlert": "{count} 件の設定を確認してください",
+    "optional": "任意の機能",
+    "columns": { "item": "項目", "status": "状態", "action": "操作" },
+    "states": {
+      "granted": "許可済み",
+      "denied": "ブロック済み",
+      "notDetermined": "未決定",
+      "restricted": "制限あり",
+      "unknown": "不明",
+      "notApplicable": "不要",
+      "ready": "準備完了",
+      "missing": "未設定",
+      "enabled": "有効",
+      "disabled": "無効",
+      "monitorsMissing": "入力監視が未開始"
+    },
+    "rows": {
+      "accessibility": { "title": "アクセシビリティ", "description": "グローバルホットキーと録音中断の保護を許可します。" },
+      "inputMonitoring": { "title": "入力監視", "description": "SayIt が設定したトリガーキーを監視できるようにします。" },
+      "microphone": { "title": "マイク", "description": "SayIt が音声を録音して文字起こしできるようにします。" },
+      "monitors": { "title": "入力監視", "description": "グローバルホットキーとキーボード修正監視を開始します。" },
+      "transcriptionKey": { "title": "文字起こし接続", "description": "Groq、Azure、Gemini、Microsoft MAI に対応しています。" },
+      "dictionary": { "title": "スマート辞書", "description": "修正したテキストから語句を任意で学習します。" },
+      "apiKey": { "title": "文章整形接続", "description": "Groq、OpenAI、Anthropic、Gemini、Azure による文章整形を任意で利用できます。" }
+    },
+    "actions": { "retry": "再試行", "openSettings": "システム設定を開く", "configure": "設定へ" },
+    "recoverySuccess": "入力監視の準備ができました。",
+    "recoveryFailed": "入力監視を開始できません。システム権限を確認して再試行してください。",
+    "recoveryFailedMac": "入力監視を開始できません。SayIt を再起動してください。更新直後の場合は、システム設定で SayIt を削除して追加し直してください。",
+    "microphoneDenied": "マイクへのアクセスがブロックされています。プライバシーとセキュリティで SayIt を許可して再試行してください。",
+    "windowsMicrophone": "Windows がマイクへのアクセスをブロックしています。デスクトップアプリと SayIt のアクセスを許可して再試行してください。",
+    "dictionary": {
+      "accessibilityDenied": "スマート辞書の修正検出にはアクセシビリティ権限が必要です。",
+      "inputMonitoringDenied": "スマート辞書の修正検出には入力監視権限が必要です。",
+      "monitorsNotReady": "入力監視を開始中です。自動回復はバックグラウンドで再試行します。"
+    }
+  },
   "accessibility": {
     "title": "アクセシビリティ権限が必要です",
     "description": "SayIt はグローバルショートカットキーを検知するために「アクセシビリティ」権限が必要です。権限がない場合、ショートカットキー機能は使用できません。",

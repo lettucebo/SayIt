@@ -1,4 +1,5 @@
 import type { Page } from "@playwright/test";
+import type { PermissionStatus } from "../../../src/types/permissions";
 
 /**
  * Dashboard 在 `pnpm dev`（純前端）下沒有 Tauri runtime，`window.__TAURI_INTERNALS__`
@@ -22,6 +23,7 @@ export interface TauriMockOptions {
     delayUntil?: string;
     body: unknown;
   }>;
+  permissionStatus?: PermissionStatus;
 }
 
 /** SQLite schema 的最新版本；回報此版本可讓所有 migration 直接略過。 */
@@ -62,6 +64,7 @@ export async function installTauriMock(
         delayUntil?: string;
         body: unknown;
       }>;
+      permissionStatus: PermissionStatus;
     }) => {
       const storeState = new Map<string, unknown>(
         Object.entries(init.storeValues),
@@ -271,6 +274,13 @@ export async function installTauriMock(
         if (cmd === "plugin:autostart|is_enabled") return false;
         if (cmd === "get_os_theme") return "light";
         if (cmd === "get_build_arch") return init.buildArch;
+        if (cmd === "get_permission_status") return init.permissionStatus;
+        if (
+          cmd === "ensure_input_monitors" ||
+          cmd === "open_privacy_settings"
+        ) {
+          return null;
+        }
         if (cmd === "list_audio_input_devices") return [];
         if (cmd === "get_default_input_device_name") return "Mock microphone";
         if (cmd === "get_azure_entra_token") {
@@ -352,6 +362,12 @@ export async function installTauriMock(
       tableList: [...MOCKED_TABLE_SET],
       sqlSelectRows: options.sqlSelectRows ?? [],
       httpResponses: options.httpResponses ?? [],
+      permissionStatus: options.permissionStatus ?? {
+        accessibility: "granted",
+        inputMonitoring: "granted",
+        microphone: "granted",
+        monitorsReady: true,
+      },
     },
   );
 }

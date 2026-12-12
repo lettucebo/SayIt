@@ -64,6 +64,11 @@ export function logErrorLine(message: string): void {
   void logError(message).catch(() => {});
 }
 
+/** 寫一筆 warn 級 log（非預期但可安全降級的流程）。 */
+export function logWarnLine(message: string): void {
+  void logWarn(message).catch(() => {});
+}
+
 /** 通知 Rust 切換檔案 Log 開關（即時生效，免重啟）。 */
 export async function setFileLoggingEnabled(enabled: boolean): Promise<void> {
   await invoke("set_file_logging_enabled", { enabled });

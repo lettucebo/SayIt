@@ -132,15 +132,18 @@ CI（`.github/workflows/ci.yml`）：Ubuntu 跑 `vue-tsc --noEmit` → `eslint s
 | `paste_text` | `plugins/clipboard_paste.rs` | useVoiceFlowStore | `text: String, restore_clipboard: bool`（`restore_clipboard` = 未開啟「轉錄結果複製到剪貼簿」時才還原原本剪貼簿內容） | `Result<(), ClipboardError>` |
 | `copy_to_clipboard` | `plugins/clipboard_paste.rs` | HistoryView | `text: String` | `Result<(), ClipboardError>` |
 | `capture_target_window` | `plugins/clipboard_paste.rs` | useVoiceFlowStore | — | `()` |
-| `check_accessibility_permission_command` | `plugins/hotkey_listener.rs` | AccessibilityGuide.vue | — | `bool` |
-| `open_accessibility_settings` | `plugins/hotkey_listener.rs` | AccessibilityGuide.vue | — | `Result<(), String>` |
-| `reinitialize_hotkey_listener` | `plugins/hotkey_listener.rs` | AccessibilityGuide.vue | `app: AppHandle` | `Result<(), String>` |
+| `check_accessibility_permission_command` | `plugins/hotkey_listener.rs` | 目前無前端呼叫點（保留向下相容） | — | `bool` |
+| `open_accessibility_settings` | `plugins/hotkey_listener.rs` | 目前無前端呼叫點（保留向下相容） | — | `Result<(), String>` |
+| `get_permission_status` | `plugins/permission_health.rs` | usePermissionStatusStore、useVoiceFlowStore | `app: AppHandle` | `PermissionStatus { accessibility, inputMonitoring, microphone, monitorsReady }`（被動查詢，macOS 權限分為 granted/denied/notDetermined/restricted/unknown/notApplicable；Windows 麥克風保守讀取 4 組 ConsentStore Value，僅任一 `Deny` 回 denied） |
+| `ensure_input_monitors` | `plugins/permission_health.rs` | usePermissionStatusStore | `app: AppHandle` | `Result<(), String>`（async command；macOS 經 `spawn_blocking`，由共用 RECOVERY lock 與世代化 TapSlot 序列化恢復；其他平台回 `Ok`） |
+| `open_privacy_settings` | `plugins/permission_health.rs` | usePermissionStatusStore（PermissionHealthCard、AccessibilityGuide 經 store 呼叫） | `pane: "accessibility" \| "inputMonitoring" \| "microphone"` | `Result<(), String>`（async command；macOS 三個 pane 皆允許；Windows 僅 microphone） |
+| `reinitialize_hotkey_listener` | `plugins/hotkey_listener.rs` | 目前無前端呼叫點（保留向下相容） | `app: AppHandle` | `Result<(), String>`（async command；macOS 委派共用監聽恢復，Windows 保留 `reset_key_states()`） |
 | `reset_hotkey_state` | `plugins/hotkey_listener.rs` | useVoiceFlowStore | `state: State<HotkeyListenerState>` | `()` |
 | `set_hotkey_capture_active` | `plugins/hotkey_listener.rs` | useVoiceFlowStore（transitionTo / initialize） | `active: bool, state: State<HotkeyListenerState>` | `()` |
 | `start_hotkey_recording` | `plugins/hotkey_listener.rs` | SettingsView | `state: State<HotkeyListenerState>` | `()` |
 | `cancel_hotkey_recording` | `plugins/hotkey_listener.rs` | SettingsView | `state: State<HotkeyListenerState>` | `()` |
 | `start_quality_monitor` | `plugins/keyboard_monitor.rs` | useVoiceFlowStore | `app: AppHandle` | `()` |
-| `start_correction_monitor` | `plugins/keyboard_monitor.rs` | useVoiceFlowStore | `app: AppHandle` | `()` |
+| `start_correction_monitor` | `plugins/keyboard_monitor.rs` | useVoiceFlowStore | `app: AppHandle, session_id: String, session_sequence: u64` | `Result<(), String>`（async command；先確保輸入監聽就緒，再只接受序號更新的修正 session；結果 payload 回同一 `sessionId`） |
 | `read_focused_text_field` | `plugins/text_field_reader.rs` | useVoiceFlowStore | — | `Result<Option<String>, String>` |
 | `get_foreground_app_name` | `plugins/text_field_reader.rs` | useVoiceFlowStore | — | `Option<String>` |
 | `read_selected_text` | `plugins/text_field_reader.rs` | useVoiceFlowStore | — | `Result<Option<String>, String>` |
@@ -178,13 +181,13 @@ CI（`.github/workflows/ci.yml`）：Ubuntu 跑 `vue-tsc --noEmit` → `eslint s
 | `hotkey:pressed` | hotkey_listener.rs | `HOTKEY_PRESSED` | `HotkeyEventPayload` |
 | `hotkey:released` | hotkey_listener.rs | `HOTKEY_RELEASED` | `HotkeyEventPayload` |
 | `hotkey:toggled` | hotkey_listener.rs | `HOTKEY_TOGGLED` | `HotkeyEventPayload` |
-| `hotkey:error` | hotkey_listener.rs | `HOTKEY_ERROR` | `HotkeyErrorPayload` |
+| `hotkey:error` | hotkey_listener.rs / permission_health.rs | `HOTKEY_ERROR` | `HotkeyErrorPayload` |
 | `hotkey:mode-toggle` | hotkey_listener.rs | `HOTKEY_MODE_TOGGLE` | `()` |
-| `escape:pressed` | hotkey_listener.rs | `ESCAPE_PRESSED` | `()` |
+| `escape:pressed` | hotkey_listener.rs / permission_health.rs | `ESCAPE_PRESSED` | `()` |
 | `hotkey:recording-captured` | hotkey_listener.rs | `HOTKEY_RECORDING_CAPTURED` | `RecordingCapturedPayload` |
 | `hotkey:recording-rejected` | hotkey_listener.rs | `HOTKEY_RECORDING_REJECTED` | `RecordingRejectedPayload` |
 | `quality-monitor:result` | keyboard_monitor.rs | `QUALITY_MONITOR_RESULT` | `QualityMonitorResultPayload` |
-| `correction-monitor:result` | keyboard_monitor.rs | `CORRECTION_MONITOR_RESULT` | `CorrectionMonitorResultPayload` |
+| `correction-monitor:result` | keyboard_monitor.rs | `CORRECTION_MONITOR_RESULT` | `CorrectionMonitorResultPayload { sessionId, anyKeyPressed, enterPressed, idleTimeout }` |
 | `audio:waveform` | audio_recorder.rs | `AUDIO_WAVEFORM` | `WaveformPayload { levels: [f32; 6] }` |
 | `audio:preview-level` | audio_recorder.rs | `AUDIO_PREVIEW_LEVEL` | `AudioPreviewLevelPayload { level: f32 }` |
 | `theme:os-changed` | lib.rs（Windows 登錄檔輪詢） | `THEME_OS_CHANGED` | `"dark"` \| `"light"`（字串）— 透明且隱藏的 HUD 在 Windows 收不到 `WM_THEMECHANGED`，故改由 Rust 廣播 |

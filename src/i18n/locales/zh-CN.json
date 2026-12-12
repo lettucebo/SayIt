@@ -614,6 +614,46 @@
     "noAiSuggestionsEnabled": "智能字典学习已启用，当你修正转录文字时系统会自动学习新词",
     "importHint": "要从其他工具（如 Typeless）迁移吗？请到「设置 → 备份与还原」导入词表（.txt/.csv/.json）。"
   },
+  "permissionHealth": {
+    "title": "权限与就绪状态",
+    "description": "检查语音输入与修正学习所需的系统权限及服务设置。",
+    "sidebarAlert": "有 {count} 项设置需要处理",
+    "optional": "可选功能",
+    "columns": { "item": "项目", "status": "状态", "action": "操作" },
+    "states": {
+      "granted": "已允许",
+      "denied": "已阻止",
+      "notDetermined": "尚未决定",
+      "restricted": "受限制",
+      "unknown": "无法判断",
+      "notApplicable": "不适用",
+      "ready": "就绪",
+      "missing": "尚未设置",
+      "enabled": "已启用",
+      "disabled": "已停用",
+      "monitorsMissing": "输入监听尚未启动"
+    },
+    "rows": {
+      "accessibility": { "title": "辅助功能", "description": "允许全局快捷键与录音中断保护。" },
+      "inputMonitoring": { "title": "输入监控", "description": "允许 SayIt 监听指定的触发键。" },
+      "microphone": { "title": "麦克风", "description": "允许 SayIt 录制语音并进行转写。" },
+      "monitors": { "title": "输入监听", "description": "启动全局快捷键与键盘修正监听。" },
+      "transcriptionKey": { "title": "语音转写连接", "description": "支持 Groq、Azure、Gemini 与 Microsoft MAI。" },
+      "dictionary": { "title": "智能词典", "description": "可选地从你修正的文字中学习词汇。" },
+      "apiKey": { "title": "文字整理连接", "description": "可选用 Groq、OpenAI、Anthropic、Gemini 或 Azure 整理文字。" }
+    },
+    "actions": { "retry": "重试", "openSettings": "打开系统设置", "configure": "前往设置" },
+    "recoverySuccess": "输入监听已启动。",
+    "recoveryFailed": "输入监听仍未就绪，请检查系统权限后重试。",
+    "recoveryFailedMac": "监听仍未就绪，请重新打开 SayIt；如果刚刚更新，请在系统设置中移除并重新添加 SayIt。",
+    "microphoneDenied": "麦克风权限已被阻止。请在隐私与安全设置中允许 SayIt，然后重试。",
+    "windowsMicrophone": "Windows 已阻止麦克风访问。请允许桌面应用和 SayIt 使用麦克风，然后重试。",
+    "dictionary": {
+      "accessibilityDenied": "智能词典的修正检测需要辅助功能权限。",
+      "inputMonitoringDenied": "智能词典的修正检测需要输入监控权限。",
+      "monitorsNotReady": "输入监听仍在启动，后台自动恢复会持续重试。"
+    }
+  },
   "accessibility": {
     "title": "需要辅助使用权限",
     "description": "SayIt 需要「辅助使用」权限来监听全局快捷键。若未授权，快捷键功能将无法使用。",
