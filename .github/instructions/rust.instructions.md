@@ -24,7 +24,7 @@ applyTo: "src-tauri/**/*.rs"
 ## Windows 專屬（硬規則）
 
 - **Copilot 鍵 `VK_F23`(0x86)**：`hotkey_listener.rs` 低階鍵盤 hook 取出 `kbd` 後須**立刻放行** F23（`if kbd.vkCode == VK_F23 { return CallNextHookEx(...); }`），禁止開放為自訂熱鍵（見 `docs/adr-windows-vk-f23.md`）。
-- **`windows` crate 0.61**：`AttachThreadInput` 從 `Win32::UI::Input::KeyboardAndMouse` 搬到 `Win32::System::Threading`（Cargo.toml features 需含 `Win32_System_Threading`）；`BOOL` 是 `windows::core::BOOL`；UI Automation 需 feature `Win32_UI_Accessibility`。
+- **`windows` crate 0.62**：`AttachThreadInput` 從 `Win32::UI::Input::KeyboardAndMouse` 搬到 `Win32::System::Threading`（Cargo.toml features 需含 `Win32_System_Threading`）；`BOOL` 是 `windows::core::BOOL`；UI Automation 需 feature `Win32_UI_Accessibility`。
 - macOS 本地 `cargo check` **不編譯** `#[cfg(target_os="windows")]` 區塊，Windows hook 須靠 CI / 實機驗證。
 
 ## 驗證

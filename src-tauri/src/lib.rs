@@ -660,11 +660,8 @@ pub fn run() {
                     tauri::image::Image::from_bytes(include_bytes!("../icons/tray-icon.png"))?
                 }
             };
-            let tray_builder = TrayIconBuilder::with_id(TRAY_ICON_ID).icon(tray_icon);
-            #[cfg(target_os = "macos")]
-            let tray_builder = tray_builder.icon_as_template(true);
-
-            tray_builder
+            TrayIconBuilder::with_id(TRAY_ICON_ID)
+                .icon_templated(tray_icon)
                 .menu(&menu)
                 // Windows：關閉左鍵選單，改由右鍵顯示選單、左鍵雙擊開啟 Dashboard；
                 // macOS/Linux：維持左鍵單擊顯示選單（menu bar 慣例）。

@@ -70,7 +70,7 @@ fn required_hud_ex_style(ex_style: u32) -> u32 {
 #[cfg(target_os = "windows")]
 fn restore_windows_hud(window: &tauri::WebviewWindow, recover_visibility: bool) {
     use std::ffi::c_void;
-    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Foundation::{GetLastError, RECT};
     use windows::Win32::Graphics::Dwm::{
         DwmEnableBlurBehindWindow, DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_BB_BLURREGION,
         DWM_BB_ENABLE, DWM_BLURBEHIND,
@@ -163,7 +163,7 @@ fn restore_windows_hud(window: &tauri::WebviewWindow, recover_visibility: bool) 
         if region.is_invalid() {
             log::warn!(
                 "[hud-window] Failed to create blur region: {}",
-                windows::core::Error::from_win32()
+                windows::core::Error::from(GetLastError())
             );
             return;
         }
@@ -187,7 +187,7 @@ fn restore_windows_hud(window: &tauri::WebviewWindow, recover_visibility: bool) 
         if !DeleteObject(region.into()).as_bool() {
             log::warn!(
                 "[hud-window] Failed to delete blur region: {}",
-                windows::core::Error::from_win32()
+                windows::core::Error::from(GetLastError())
             );
         }
     }

@@ -177,11 +177,20 @@ export async function installTauriMock(
         return promise;
       };
 
-      const invokeHttp = async (cmd: string, args: Record<string, unknown>) => {
+      const invokeHttp = async (
+        cmd: string,
+        args: Record<string, unknown>,
+        options: { headers?: Record<string, string> } = {},
+      ) => {
         switch (cmd) {
           case "plugin:http|fetch": {
-            const clientConfig =
-              (args.clientConfig as Record<string, unknown>) ?? {};
+            const encodedClientConfig = options.headers?.["client-config"];
+            const clientConfig = encodedClientConfig
+              ? (JSON.parse(decodeURIComponent(encodedClientConfig)) as Record<
+                  string,
+                  unknown
+                >)
+              : ((args.clientConfig as Record<string, unknown>) ?? {});
             const request = {
               url: String(clientConfig.url ?? ""),
               method: String(clientConfig.method ?? "GET"),
@@ -241,11 +250,12 @@ export async function installTauriMock(
       const invoke = async (
         cmd: string,
         args: Record<string, unknown> = {},
+        options: { headers?: Record<string, string> } = {},
       ): Promise<unknown> => {
         invokeCountMap.set(cmd, (invokeCountMap.get(cmd) ?? 0) + 1);
         if (cmd.startsWith("plugin:store|")) return invokeStore(cmd, args);
         if (cmd.startsWith("plugin:sql|")) return invokeSql(cmd, args);
-        if (cmd.startsWith("plugin:http|")) return invokeHttp(cmd, args);
+        if (cmd.startsWith("plugin:http|")) return invokeHttp(cmd, args, options);
         if (cmd === "plugin:event|listen") {
           const eventId = ++nextListenerId;
           eventCallbackIdMap.set(eventId, Number(args.handler));

@@ -47,7 +47,7 @@
 框架：    Tauri v2 + sentry 0.46 + cpal 0.15 + reqwest 0.12 + arboard 3
 平台特化：
   - macOS：core-graphics, core-foundation, objc, CoreAudio FFI
-  - Windows：windows 0.61（KeyboardAndMouse, Audio_Endpoints, ...）
+  - Windows：windows 0.62（KeyboardAndMouse, Audio_Endpoints, ...）
 測試：    內嵌 #[cfg(test)] mod tests（17+ 純函式測試於 lib.rs）
 ```
 
