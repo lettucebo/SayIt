@@ -10,7 +10,7 @@
 
 | 軌道                       | 數量    | 來源                                                                        |
 | -------------------------- | ------- | --------------------------------------------------------------------------- |
-| Tauri Commands             | **53**  | `lib.rs::run()` 的 `generate_handler!` macro                                |
+| Tauri Commands             | **56**  | `lib.rs::run()` 的 `generate_handler!` macro                                |
 | Rust → Frontend Events     | **13**  | Rust 端 `emit()` 的事件名（前端常數在 `useTauriEvents.ts`）                 |
 | Frontend-only Events       | **9**   | `src/composables/useTauriEvents.ts`                                         |
 
@@ -216,6 +216,10 @@ invoke('transcribe_audio', {
 }) → Result<TranscriptionResult, TranscriptionError>
 ```
 
+> **首次送出路徑**：`transcribe_audio` 對 Groq / Azure / Gemini / MAI 全部先執行內嵌
+> Silero VAD v6.3。WAV 驗證、重取樣或推論錯誤一律 fail-open 回原 WAV；純靜音回空轉錄，
+> `sentAudioDurationMs: 0` 且不發任何 HTTP 請求。429／5xx 同一次重試只重送已裁切 WAV。
+
 > **MAI 的 `modelId`**：allowlist 為 `'mai-transcribe-1.5' | 'mai-transcribe-2'`（Rust `MAI_TRANSCRIPTION_MODELS`
 > 與前端 `MAI_TRANSCRIPTION_MODEL_LIST` 必須一致）。allowlist 外的值一律退回 `mai-transcribe-1.5`，
 > 也就是本功能推出前唯一送出過的 wire 行為。正規 ID 一律小寫 kebab（用量統計以 SQL `model LIKE 'mai-%'`
@@ -242,6 +246,9 @@ invoke('retranscribe_from_file', {
 }) → Result<TranscriptionResult, TranscriptionError>
 ```
 
+> **人工重送路徑**：`retranscribe_from_file` 刻意 bypass VAD，直接送磁碟原 WAV，供 HUD
+> 重試與歷史「重新辨識」在 VAD 誤判時作為逃生口。`test_whisper_connection` 同樣不套 VAD。
+
 #### `test_whisper_connection`
 ```ts
 invoke('test_whisper_connection', {
@@ -255,8 +262,9 @@ invoke('test_whisper_connection', {
 - **呼叫端**：`src/lib/connectionTest.ts`（SettingsView 的連線測試按鈕）
 
 **型別**：
-- `TranscriptionResult = { rawText: string, transcriptionDurationMs: number, noSpeechProbability: number | null, peakEnergyLevel: number, rmsEnergyLevel: number, promptTokens: number | null, completionTokens: number | null, totalTokens: number | null }`
-  — `noSpeechProbability`：Gemini 與 MAI 無此信號回 `null`，前端幻覺偵測 Layer 2b 跳過
+- `TranscriptionResult = { rawText: string, sentAudioDurationMs: number, transcriptionDurationMs: number, noSpeechProbability: number | null, peakEnergyLevel: number, rmsEnergyLevel: number, promptTokens: number | null, completionTokens: number | null, totalTokens: number | null }`
+  — `sentAudioDurationMs`：實際送給 provider 的 WAV 時長；首次送出可能因 VAD 縮短，純靜音不送出為 `0`，WAV 解析失敗時以 16 kHz 16-bit mono 位元組估算；歷史 `recordingDurationMs` 維持原錄音時間
+  — `noSpeechProbability`：Gemini 與 MAI 的 HTTP 結果無此信號回 `null`；首次 VAD 判定純靜音時直接回 `1.0`
   — `peak/rmsEnergyLevel`：僅 `retranscribe_from_file` 會從 WAV 計算；即時轉錄路徑留 `0.0`（改用 recorder 的 `StopRecordingResult`）
   — `prompt/completion/totalTokens`：僅 Gemini 回報（依 token 計量）；Whisper（Groq/Azure）以音訊時長計費，為 `null`
 - `TranscriptionError`（thiserror enum）

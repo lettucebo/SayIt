@@ -107,10 +107,14 @@ function createRecord(
 
 const GOOD_TRANSCRIBE_RESULT = {
   rawText: "這是重新辨識後得到的完整句子內容。",
+  sentAudioDurationMs: 2400,
   transcriptionDurationMs: 280,
   noSpeechProbability: 0.01,
   peakEnergyLevel: 0.5,
   rmsEnergyLevel: 0.1,
+  promptTokens: null,
+  completionTokens: null,
+  totalTokens: null,
 };
 
 describe("useHistoryStore retry", () => {
@@ -217,10 +221,14 @@ describe("useHistoryStore retry", () => {
     it("[P2] 幻覺結果（靜音 + 高 NSP）→ 保留 failed", async () => {
       h.mockInvoke.mockResolvedValue({
         rawText: "幻覺出來的一長串文字但其實完全沒有人聲",
+        sentAudioDurationMs: 3000,
         transcriptionDurationMs: 280,
         noSpeechProbability: 0.95,
         peakEnergyLevel: 0,
         rmsEnergyLevel: 0,
+        promptTokens: null,
+        completionTokens: null,
+        totalTokens: null,
       });
       const store = useHistoryStore();
       const record = createRecord();

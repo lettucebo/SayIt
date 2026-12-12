@@ -1,6 +1,6 @@
 use std::io::Cursor;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::Instant;
@@ -75,6 +75,20 @@ struct RecordingHandle {
 pub struct AudioRecorderState {
     recording: Mutex<Option<RecordingHandle>>,
     pub(crate) wav_buffer: Mutex<Option<Vec<u8>>>,
+    pub(crate) wav_generation: AtomicU64,
+}
+
+fn store_wav_buffer(
+    state: &AudioRecorderState,
+    wav_data: Vec<u8>,
+) -> Result<(), AudioRecorderError> {
+    let mut wav_guard = state
+        .wav_buffer
+        .lock()
+        .map_err(|_| AudioRecorderError::LockPoisoned)?;
+    *wav_guard = Some(wav_data);
+    state.wav_generation.fetch_add(1, Ordering::AcqRel);
+    Ok(())
 }
 
 impl AudioRecorderState {
@@ -82,6 +96,7 @@ impl AudioRecorderState {
         Self {
             recording: Mutex::new(None),
             wav_buffer: Mutex::new(None),
+            wav_generation: AtomicU64::new(0),
         }
     }
 
@@ -386,11 +401,7 @@ pub fn stop_recording(
     );
 
     // Store WAV buffer for transcription to consume
-    let mut wav_guard = state
-        .wav_buffer
-        .lock()
-        .map_err(|_| AudioRecorderError::LockPoisoned)?;
-    *wav_guard = Some(wav_data);
+    store_wav_buffer(&state, wav_data)?;
 
     Ok(StopRecordingResult {
         recording_duration_ms,
@@ -875,7 +886,15 @@ pub(super) fn encode_wav(samples: &[i16], sample_rate: u32) -> Result<Vec<u8>, A
         sample_format: hound::SampleFormat::Int,
     };
 
-    let mut buffer = Cursor::new(Vec::with_capacity(samples.len() * 2 + 44));
+    let capacity = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(44))
+        .ok_or_else(|| AudioRecorderError::WavEncode("WAV buffer size overflow".to_string()))?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(capacity)
+        .map_err(|e| AudioRecorderError::WavEncode(format!("WAV buffer allocation failed: {e}")))?;
+    let mut buffer = Cursor::new(raw);
     {
         let mut writer = hound::WavWriter::new(&mut buffer, spec)
             .map_err(|e| AudioRecorderError::WavEncode(e.to_string()))?;
@@ -1083,6 +1102,20 @@ mod tests {
         let state = AudioRecorderState::new();
         assert!(state.recording.lock().unwrap().is_none());
         assert!(state.wav_buffer.lock().unwrap().is_none());
+        assert_eq!(state.wav_generation.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_store_wav_buffer_advances_generation_each_time() {
+        let state = AudioRecorderState::new();
+        store_wav_buffer(&state, b"first".to_vec()).expect("first WAV stores");
+        assert_eq!(state.wav_generation.load(Ordering::Acquire), 1);
+        store_wav_buffer(&state, b"second".to_vec()).expect("second WAV stores");
+        assert_eq!(state.wav_generation.load(Ordering::Acquire), 2);
+        assert_eq!(
+            state.wav_buffer.lock().expect("wav lock").as_deref(),
+            Some(b"second".as_slice())
+        );
     }
 
     #[test]

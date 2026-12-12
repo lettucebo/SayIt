@@ -396,6 +396,8 @@ function buildAnthropicFetchParams(
       headers: {
         "x-api-key": apiKey,
         "anthropic-version": "2023-06-01",
+        // tauri-plugin-http 會附帶 Origin，Anthropic 會將請求視為瀏覽器 CORS。
+        "anthropic-dangerous-direct-browser-access": "true",
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
