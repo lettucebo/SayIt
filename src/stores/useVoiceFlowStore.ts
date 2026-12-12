@@ -2375,10 +2375,9 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             convertFinalSimplifiedToTraditional:
               !enhanceResult.wasAnomalous && convertFinalEnhancedOutput,
           });
-          if (!isCurrentFlow()) return;
           if (!pasteText) return;
 
-          // 更新 DB status（UPDATE 而非 INSERT）→ 完成後記錄 API 用量（FK 依賴）
+          // 貼上成功後即使世代變動仍補寫歷史與用量（避免已貼字卻漏記）
           const historyStore = useHistoryStore();
           void historyStore
             .updateTranscriptionOnRetrySuccess({
@@ -2405,6 +2404,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
                 `useVoiceFlowStore: updateTranscriptionOnRetrySuccess failed: ${extractErrorMessage(err)}`,
               ),
             );
+          if (!isCurrentFlow()) return;
         } catch (enhanceError) {
           if (!isCurrentFlow()) return;
           const fallbackEnhancementDurationMs =
@@ -2440,7 +2440,6 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             sentAudioDurationMs: result.sentAudioDurationMs,
             flowEpoch,
           });
-          if (!isCurrentFlow()) return;
           if (!pasteText) return;
 
           const historyStore = useHistoryStore();
@@ -2469,6 +2468,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
                 `useVoiceFlowStore: updateTranscriptionOnRetrySuccess failed: ${extractErrorMessage(err)}`,
               ),
             );
+          if (!isCurrentFlow()) return;
         }
       } else {
         // 不需要 AI 整理
@@ -2494,7 +2494,6 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
           sentAudioDurationMs: result.sentAudioDurationMs,
           flowEpoch,
         });
-        if (!isCurrentFlow()) return;
         if (!pasteText) return;
 
         const historyStore = useHistoryStore();
@@ -2521,6 +2520,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
               `useVoiceFlowStore: updateTranscriptionOnRetrySuccess failed: ${extractErrorMessage(err)}`,
             ),
           );
+        if (!isCurrentFlow()) return;
       }
 
       // 重送成功 → 重置所有重送狀態

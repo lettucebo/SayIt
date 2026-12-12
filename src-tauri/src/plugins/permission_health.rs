@@ -389,11 +389,6 @@ pub mod lifecycle {
             }
         }
 
-        pub fn disable_after(&self, before_disable: impl FnOnce()) {
-            before_disable();
-            self.disabled();
-        }
-
         pub fn finish(&self) {
             if let Ok(mut state) = self.slot.state.lock() {
                 if state.generation == self.generation {
@@ -410,6 +405,19 @@ pub mod lifecycle {
                 }
             }
         }
+    }
+
+    /// Serializes tap teardown against in-flight event callbacks via a shared gate mutex:
+    /// once `disable` runs under `gate`, no callback can pass `!is_current()` to emit a new
+    /// press, and `snapshot_and_reset` sees every press already committed before teardown.
+    pub fn disable_with_gate<G, R>(
+        gate: &Mutex<G>,
+        disable: impl FnOnce(),
+        snapshot_and_reset: impl FnOnce() -> R,
+    ) -> R {
+        let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        disable();
+        snapshot_and_reset()
     }
 
     pub fn ensure_pair<HA, HB>(
@@ -673,8 +681,82 @@ pub mod lifecycle {
                 }
             };
 
-            ticket.disable_after(|| event_list.lock().unwrap().push("snapshot"));
-            assert_eq!(*event_list.lock().unwrap(), ["snapshot", "stop"]);
+            let gate = Mutex::new(());
+            disable_with_gate(
+                &gate,
+                || ticket.disabled(),
+                || event_list.lock().unwrap().push("snapshot"),
+            );
+            assert!(!ticket.is_current());
+            assert_eq!(*event_list.lock().unwrap(), ["stop", "snapshot"]);
+        }
+
+        #[test]
+        fn disable_with_gate_blocks_events_after_teardown_and_sees_in_flight_press() {
+            let slot = Slot::new();
+            let ticket_holder = Arc::new(Mutex::new(None));
+            let holder = ticket_holder.clone();
+            slot.ensure(move |ticket| {
+                thread::spawn(move || {
+                    *holder.lock().unwrap() = Some(ticket.clone());
+                    ticket
+                        .publish(FakeHandle {
+                            stopped: Arc::new(AtomicBool::new(false)),
+                            exits: Arc::new(AtomicBool::new(true)),
+                        })
+                        .unwrap();
+                });
+                Ok(())
+            })
+            .unwrap();
+            let ticket = ticket_holder.lock().unwrap().take().unwrap();
+            let gate = Arc::new(Mutex::new(()));
+            let pressed = Arc::new(AtomicBool::new(false));
+            let entered_gate = Arc::new(std::sync::Barrier::new(2));
+            let release_callback = Arc::new(std::sync::Barrier::new(2));
+
+            let cb_gate = gate.clone();
+            let cb_pressed = pressed.clone();
+            let cb_ticket = ticket.clone();
+            let cb_entered = entered_gate.clone();
+            let cb_release = release_callback.clone();
+            let in_flight = thread::spawn(move || {
+                let _g = cb_gate.lock().unwrap();
+                cb_entered.wait();
+                cb_release.wait();
+                if cb_ticket.is_current() {
+                    cb_pressed.store(true, Ordering::SeqCst);
+                }
+            });
+
+            entered_gate.wait();
+            let td_gate = gate.clone();
+            let td_pressed = pressed.clone();
+            let td_ticket = ticket.clone();
+            let teardown = thread::spawn(move || {
+                disable_with_gate(
+                    &td_gate,
+                    || td_ticket.disabled(),
+                    || td_pressed.swap(false, Ordering::SeqCst),
+                )
+            });
+
+            // Let the in-flight callback finish committing `pressed = true` before teardown snapshots.
+            release_callback.wait();
+            in_flight.join().unwrap();
+            assert!(
+                teardown.join().unwrap(),
+                "teardown must observe the in-flight press committed before disabling"
+            );
+
+            // Any subsequent callback taking the gate sees `!is_current()` and must not re-set `pressed`.
+            {
+                let _g = gate.lock().unwrap();
+                if ticket.is_current() {
+                    pressed.store(true, Ordering::SeqCst);
+                }
+            }
+            assert!(!pressed.load(Ordering::SeqCst));
         }
 
         #[test]
@@ -1108,8 +1190,7 @@ mod macos_impl {
                     app.try_state::<hotkey_listener::HotkeyListenerState>(),
                     app.try_state::<keyboard_monitor::KeyboardMonitorState>(),
                 ) {
-                    super::handle_hotkey_tap_lost(&app);
-                    hotkey.stop_tap();
+                    super::teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
                     keyboard.stop_tap();
                     super::wake_watchdog();
                 }
@@ -1176,19 +1257,27 @@ pub fn should_emit_startup_hotkey_error(ready: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn handle_hotkey_tap_lost<R: Runtime>(app: &AppHandle<R>) {
-    let (was_pressed, was_voice_active) = app
-        .try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
-        .map(|state| state.tap_activity_snapshot())
-        .unwrap_or((false, false));
+pub(crate) fn teardown_hotkey_tap_and_abort<R: Runtime>(
+    app: &AppHandle<R>,
+    disable_tap: impl FnOnce(),
+) {
+    let (was_pressed, was_voice_active) = if let Some(hotkey) =
+        app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
+    {
+        lifecycle::disable_with_gate(hotkey.tap_event_gate(), disable_tap, || {
+            let snapshot = hotkey.tap_activity_snapshot();
+            hotkey.prepare_tap_recovery();
+            snapshot
+        })
+    } else {
+        disable_tap();
+        (false, false)
+    };
     let had_recording = app
         .try_state::<crate::plugins::audio_recorder::AudioRecorderState>()
         .map(|state| state.cancel_recording_if_active())
         .unwrap_or(false);
 
-    if let Some(state) = app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>() {
-        state.prepare_tap_recovery();
-    }
     if was_pressed || was_voice_active || had_recording {
         let _ = tauri::Emitter::emit(app, "escape:pressed", ());
     }
@@ -1203,11 +1292,10 @@ pub fn get_permission_status<R: Runtime>(app: AppHandle<R>) -> PermissionStatus 
         let microphone = microphone_permission_state();
 
         if accessibility == PermissionState::Denied {
-            handle_hotkey_tap_lost(&app);
             if let Some(hotkey) =
                 app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
             {
-                hotkey.stop_tap();
+                teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
             }
             if let Some(keyboard) =
                 app.try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
@@ -1272,7 +1360,7 @@ pub(crate) fn ensure_input_monitors_blocking<R: Runtime>(app: AppHandle<R>) -> R
 
         if !hotkey.tap_ready() {
             if hotkey.has_unhealthy_tap() {
-                handle_hotkey_tap_lost(&app);
+                teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
             } else {
                 hotkey.prepare_tap_recovery();
             }

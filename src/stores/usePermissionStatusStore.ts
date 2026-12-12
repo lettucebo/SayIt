@@ -23,6 +23,7 @@ export const usePermissionStatusStore = defineStore(
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
     let queryPromise: Promise<PermissionStatus> | null = null;
     let recoveryPromise: Promise<boolean> | null = null;
+    let autoRecoverySuppressed = false;
 
     const requiresBackgroundPolling = computed(() => {
       const current = status.value;
@@ -41,8 +42,17 @@ export const usePermissionStatusStore = defineStore(
     }
 
     function applyStatus(next: PermissionStatus): PermissionStatus {
+      const previous = status.value;
       if (next.monitorsReady) {
         recoveryFailed.value = false;
+        autoRecoverySuppressed = false;
+      } else if (
+        previous &&
+        (next.accessibility !== previous.accessibility ||
+          next.inputMonitoring !== previous.inputMonitoring)
+      ) {
+        // 權限切換後允許再次自動嘗試恢復，同時保留既有失敗提示直到監聽真正就緒
+        autoRecoverySuppressed = false;
       }
       status.value = next;
       return next;
@@ -62,7 +72,7 @@ export const usePermissionStatusStore = defineStore(
 
     async function ensure(force = false): Promise<boolean> {
       if (recoveryPromise) return recoveryPromise;
-      if (!force && recoveryFailed.value) return false;
+      if (!force && autoRecoverySuppressed) return false;
 
       isRecovering.value = true;
       recoveryPromise = invoke<void>("ensure_input_monitors")
@@ -70,10 +80,12 @@ export const usePermissionStatusStore = defineStore(
           await query();
           const ready = status.value?.monitorsReady === true;
           recoveryFailed.value = !ready;
+          autoRecoverySuppressed = !ready;
           return ready;
         })
         .catch(() => {
           recoveryFailed.value = true;
+          autoRecoverySuppressed = true;
           return false;
         })
         .finally(() => {
@@ -90,7 +102,7 @@ export const usePermissionStatusStore = defineStore(
         isVisible() &&
         next.accessibility === "granted" &&
         !next.monitorsReady &&
-        !recoveryFailed.value
+        !autoRecoverySuppressed
       ) {
         await ensure();
       }

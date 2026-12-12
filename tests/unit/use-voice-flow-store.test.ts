@@ -3743,6 +3743,53 @@ describe("useVoiceFlowStore", () => {
         expect(mockUpdateTranscriptionOnRetrySuccess).toHaveBeenCalledTimes(1));
     });
 
+    it("[P0] 重送貼上途中收到 ESC 取消仍保留歷史更新與用量寫入", async () => {
+      const store = useVoiceFlowStore();
+      await store.initialize();
+      await setupFailedTranscription(store);
+      const rawText = "短句";
+      mockSettingsState.isEnhancementThresholdEnabled = true;
+      mockSettingsState.enhancementThresholdCharCount = 10;
+      const pasteDeferred = createDeferredPromise<undefined>();
+      const baseHandler = createMockInvokeHandler({
+        retranscribeResult: {
+          rawText,
+          sentAudioDurationMs: 1800,
+          transcriptionDurationMs: 250,
+          noSpeechProbability: 0.01,
+        },
+      });
+      mockInvoke.mockImplementation(async (cmd: string) => {
+        if (cmd === "paste_text") return pasteDeferred.promise;
+        return baseHandler(cmd);
+      });
+
+      const retryPromise = store.handleRetryTranscription();
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledWith("paste_text", {
+          text: rawText,
+          restoreClipboard: false,
+        });
+      });
+
+      // 貼上進行中觸發 ESC（推進世代），但 paste_text 已完成貼字
+      triggerHotkeyEvent("escape:pressed");
+      pasteDeferred.resolvePromise(undefined);
+      await retryPromise;
+
+      await vi.waitFor(() => {
+        expect(mockUpdateTranscriptionOnRetrySuccess).toHaveBeenCalledTimes(1);
+      });
+      await vi.waitFor(() => {
+        expect(mockAddApiUsage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            apiType: "whisper",
+            audioDurationMs: 1800,
+          }),
+        );
+      });
+    });
+
     it("[P0] 重送失敗（空轉錄）不再提供重送按鈕", async () => {
       const store = useVoiceFlowStore();
       await store.initialize();

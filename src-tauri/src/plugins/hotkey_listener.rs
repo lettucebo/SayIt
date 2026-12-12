@@ -146,6 +146,10 @@ pub struct HotkeyListenerState {
     tap: crate::plugins::permission_health::lifecycle::Slot<
         crate::plugins::permission_health::RunLoopStopper,
     >,
+    /// Serializes macOS CGEventTap event submission against tap teardown snapshots
+    /// so no in-flight callback can emit `hotkey:pressed` after teardown snapshots activity.
+    #[cfg(target_os = "macos")]
+    tap_event_gate: Arc<Mutex<()>>,
 }
 
 impl Clone for HotkeyListenerState {
@@ -157,6 +161,8 @@ impl Clone for HotkeyListenerState {
             voice_active: self.voice_active.clone(),
             #[cfg(target_os = "macos")]
             tap: self.tap.clone(),
+            #[cfg(target_os = "macos")]
+            tap_event_gate: self.tap_event_gate.clone(),
         }
     }
 }
@@ -181,6 +187,11 @@ impl HotkeyListenerState {
         }
         self.is_pressed.store(false, Ordering::SeqCst);
         self.is_toggled_on.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn tap_event_gate(&self) -> &Mutex<()> {
+        &self.tap_event_gate
     }
 
     #[cfg(target_os = "macos")]
@@ -716,6 +727,7 @@ pub(crate) fn start_event_tap<R: Runtime>(
             let cancelled = Arc::new(AtomicBool::new(false));
             let callback_cancelled = cancelled.clone();
             let callback_ticket = ticket.clone();
+            let lost_app_handle = app_handle.clone();
 
             if ticket.start_cancelled() {
                 return;
@@ -734,12 +746,20 @@ pub(crate) fn start_event_tap<R: Runtime>(
                         event_type,
                         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
                     ) {
-                        callback_ticket.disable_after(|| {
-                            crate::plugins::permission_health::handle_hotkey_tap_lost(&app_handle);
-                        });
+                        crate::plugins::permission_health::teardown_hotkey_tap_and_abort(
+                            &app_handle,
+                            || {
+                                callback_cancelled.store(true, Ordering::Release);
+                                callback_ticket.disabled();
+                            },
+                        );
                         crate::plugins::permission_health::wake_watchdog();
                         return;
                     }
+                    let _event_gate = state
+                        .tap_event_gate()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if callback_cancelled.load(Ordering::Acquire) || !callback_ticket.is_current() {
                         return;
                     }
@@ -948,8 +968,12 @@ pub(crate) fn start_event_tap<R: Runtime>(
                             }
                         }
                         if lost {
-                            crate::plugins::permission_health::handle_hotkey_tap_lost(&app_handle);
-                            ticket.disabled();
+                            crate::plugins::permission_health::teardown_hotkey_tap_and_abort(
+                                &lost_app_handle,
+                                || {
+                                    ticket.disabled();
+                                },
+                            );
                             crate::plugins::permission_health::wake_watchdog();
                         }
                         current_run_loop.remove_source(&loop_source, kCFRunLoopCommonModes);
@@ -1845,6 +1869,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                 voice_active: Arc::new(AtomicBool::new(false)),
                 #[cfg(target_os = "macos")]
                 tap: crate::plugins::permission_health::lifecycle::Slot::new(),
+                #[cfg(target_os = "macos")]
+                tap_event_gate: Arc::new(Mutex::new(())),
             };
 
             #[cfg(not(target_os = "macos"))]
@@ -1906,6 +1932,8 @@ mod tests {
             voice_active: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "macos")]
             tap: crate::plugins::permission_health::lifecycle::Slot::new(),
+            #[cfg(target_os = "macos")]
+            tap_event_gate: Arc::new(Mutex::new(())),
         }
     }
 

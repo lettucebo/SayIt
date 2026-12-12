@@ -159,20 +159,48 @@ describe("usePermissionStatusStore", () => {
     ).toHaveLength(2);
   });
 
-  it("[P0] permission 狀態變化不清除失敗，直到 monitorsReady 為 true", async () => {
+  it("[P0] permission 狀態變化不清除失敗，但補權後允許立即自動重試直到 monitorsReady 為 true", async () => {
     const store = usePermissionStatusStore();
-    store.recoveryFailed = true;
-    mockInvoke
-      .mockResolvedValueOnce({
-        ...READY_STATUS,
-        microphone: "denied",
-        monitorsReady: false,
-      })
-      .mockResolvedValueOnce(READY_STATUS);
+    const deniedStatus: PermissionStatus = {
+      ...READY_STATUS,
+      accessibility: "denied",
+      monitorsReady: false,
+    };
+    const grantedUnreadyStatus: PermissionStatus = {
+      ...READY_STATUS,
+      accessibility: "granted",
+      monitorsReady: false,
+    };
+    let ensureCalls = 0;
+    let statusStep = 0;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_permission_status") {
+        statusStep += 1;
+        if (statusStep === 1) return Promise.resolve(grantedUnreadyStatus);
+        if (statusStep === 2) return Promise.resolve(deniedStatus);
+        if (statusStep === 3) return Promise.resolve(grantedUnreadyStatus);
+        return Promise.resolve(READY_STATUS);
+      }
+      if (command === "ensure_input_monitors") {
+        ensureCalls += 1;
+        if (ensureCalls === 1) return Promise.reject(new Error("first fail"));
+        return Promise.resolve(undefined);
+      }
+      return Promise.resolve(undefined);
+    });
 
-    await store.query();
+    await store.refresh();
+    expect(ensureCalls).toBe(1);
     expect(store.recoveryFailed).toBe(true);
-    await store.query();
+
+    // 撤權時維持失敗提示，但權限改變會解除自動重試抑制
+    await store.refresh();
+    expect(store.recoveryFailed).toBe(true);
+    expect(ensureCalls).toBe(1);
+
+    // 補權後應立即自動再次呼叫 ensure，成功後才清除失敗提示
+    await store.refresh();
+    expect(ensureCalls).toBe(2);
     expect(store.recoveryFailed).toBe(false);
   });
 });
