@@ -20,7 +20,7 @@ _This file contains critical rules and patterns that AI agents must follow when 
 
 | Layer | Technology | Version | Notes |
 |-------|-----------|---------|-------|
-| Desktop Framework | Tauri | v2.10.x | 雙視窗、System Tray、macOS Private API |
+| Desktop Framework | Tauri | v2.13.x | 雙視窗、System Tray、macOS Private API |
 | Frontend | Vue 3 | ^3.5 | Composition API only（禁止 Options API） |
 | Language (Frontend) | TypeScript | ^5.7 | strict mode 啟用 |
 | Language (Backend) | Rust | 2021 edition | — |
@@ -61,12 +61,13 @@ _This file contains critical rules and patterns that AI agents must follow when 
 | Plugin | Rust Version | JS Version | 用途 |
 |--------|-------------|-----------|------|
 | `tauri-plugin-shell` | 2 | ^2 | Shell 操作 |
-| `tauri-plugin-http` | 2 | ^2.5.7 | HTTP 請求（繞過 CORS） |
+| `tauri-plugin-http` | 2.10.0 | ^2.10.0 | HTTP 請求（繞過 CORS） |
 | `tauri-plugin-sql` | 2.3.1 | ^2.3.2 | SQLite 資料庫 |
 | `tauri-plugin-autostart` | 2.5.1 | ^2.5.1 | 開機啟動 |
 | `tauri-plugin-updater` | ~2.10.0 | ^2.10.0 | 應用更新 |
-| `tauri-plugin-store` | ~2.4 | ^2.4.2 | 鍵值存儲（API Key） |
+| `tauri-plugin-store` | ~2.5 | ^2.5.1 | 鍵值存儲（API Key） |
 | `tauri-plugin-process` | 2 | ^2.3.1 | App 重啟（自動更新後 relaunch） |
+| `tauri-plugin-dialog` | 2.9.0 | ^2.9.0 | 原生開啟／儲存對話框 |
 
 ### Rust Platform Dependencies
 
@@ -74,7 +75,7 @@ _This file contains critical rules and patterns that AI agents must follow when 
 |------|------|------|
 | `core-graphics` 0.24 + `core-foundation` 0.10 + `objc` 0.2 | macOS | 視窗控制、CGEventTap |
 | 原生 CoreAudio FFI（`extern "C"`，無 crate wrapper） | macOS | 系統音量控制（AudioObjectGetPropertyData/SetPropertyData） |
-| `windows` 0.61 | Windows | Win32 API、鍵盤 Hook、IAudioEndpointVolume（系統音量） |
+| `windows` 0.62 | Windows | Win32 API、鍵盤 Hook、IAudioEndpointVolume（系統音量） |
 | `arboard` 3 | 跨平台 | 剪貼簿存取 |
 | `cpal` 0.15 + `hound` 3.5 + `rustfft` 6 | 跨平台 | 音訊錄製、WAV 編碼、FFT 波形分析 |
 | `reqwest` 0.12 (multipart, json) | 跨平台 | Groq Whisper API（Rust 直接呼叫） |

@@ -11,7 +11,7 @@
 | 檔案 | applyTo | 內容 |
 |------|---------|------|
 | `.github/instructions/frontend.instructions.md` | `src/**/*.{ts,vue}` | Vue / shadcn-vue / 語意色彩 / store 依賴方向 / useTauriEvents / invoke 錯誤 / SQLite 映射 / 型別命名 |
-| `.github/instructions/rust.instructions.md` | `src-tauri/**/*.rs` | `generate_handler!` / plugins / 錯誤 enum / VK_F23 / windows crate 0.61 / rustls |
+| `.github/instructions/rust.instructions.md` | `src-tauri/**/*.rs` | `generate_handler!` / plugins / 錯誤 enum / VK_F23 / windows crate 0.62 / rustls |
 | `.github/instructions/tests.instructions.md` | `tests/**` | 測試分層 / factory / `data-testid` / priority tag / 禁用項 |
 
 **權威文件（變更前請先讀對應檔，其中規則優先於概述）：**
@@ -239,7 +239,7 @@ CI（`.github/workflows/ci.yml`）：Ubuntu 跑 `vue-tsc --noEmit` → `eslint s
 - **`pnpm tauri dev` 會使用與已安裝 App 相同的 SQLite 路徑**（Windows `%APPDATA%\com.sayit.app\app.db`）；破壞性 migration / 資料測試前先備份，能用 Playwright mock 就不要碰真 DB。
 - **CSP / 安全功能必須用 `pnpm tauri build --debug` 測**，dev mode 不受 CSP 影響。
 - **macOS IPC binary**：`tauri::ipc::Response` raw bytes 走 JSON `number[]`，前端用 `new Uint8Array(raw)` 轉換。`convertFileSrc` 產生 `asset://localhost/`，但 CSP `media-src` 需 `http://asset.localhost`；偏好 Rust IPC + Blob URL 繞過。
-- Rust / Windows 專屬細節（VK_F23、`windows` crate 0.61、rustls）見 `.github/instructions/rust.instructions.md`。
+- Rust / Windows 專屬細節（VK_F23、`windows` crate 0.62、rustls）見 `.github/instructions/rust.instructions.md`。
 
 ## CI/CD 與發版
 

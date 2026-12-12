@@ -37,7 +37,7 @@ SayIt backend 是一個 **Tauri v2 Rust runtime**，扮演四個角色：
 |                    | core-foundation       | 0.10    | CFRelease                                           |
 |                    | objc                  | 0.2     | NSWindow private API（setLevel:、collectionBehavior） |
 |                    | （原生 FFI）          | —       | CoreAudio AudioObjectGet/SetPropertyData（系統音量） |
-| **Windows only**   | windows               | 0.61    | Win32：foundation、WindowsAndMessaging、KeyboardAndMouse、Audio、Audio_Endpoints、Com、Threading |
+| **Windows only**   | windows               | 0.62    | Win32：foundation、WindowsAndMessaging、KeyboardAndMouse、Audio、Audio_Endpoints、Com、Threading |
 
 ---
 

@@ -195,7 +195,7 @@ mod windows_audio {
     /// 初始化 COM 並回傳 scope guard。guard 必須存活到 COM 操作全部完成。
     fn init_com() -> Result<ComGuard, String> {
         unsafe {
-            // windows crate 0.61: CoInitializeEx 回傳 HRESULT
+            // windows crate 0.62: CoInitializeEx 回傳 HRESULT
             // S_OK (0) / S_FALSE (1) → 需要配對 CoUninitialize
             // RPC_E_CHANGED_MODE (0x80010106) → 已在其他模式 init，不需 CoUninitialize
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
