@@ -110,6 +110,37 @@ pub mod lifecycle {
             handle.is_some_and(|handle| handle.is_alive())
         }
 
+        #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+        pub fn current_generation(&self) -> Option<u64> {
+            self.state
+                .lock()
+                .ok()
+                .and_then(|state| state.handle.as_ref().map(|_| state.generation))
+        }
+
+        #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+        pub fn stop_if_generation(&self, expected_generation: u64) -> bool {
+            let old = match self.state.lock() {
+                Ok(mut state) => {
+                    if state.generation == expected_generation && state.handle.is_some() {
+                        let old = state.handle.take();
+                        state.generation = state.generation.wrapping_add(1);
+                        state.draining = old.clone();
+                        old
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => return false,
+            };
+            if let Some(old) = old {
+                old.stop();
+                true
+            } else {
+                false
+            }
+        }
+
         pub fn stop(&self) {
             let (old, starting) = match self.state.lock() {
                 Ok(mut state) => {
@@ -679,6 +710,38 @@ pub mod lifecycle {
         }
 
         #[test]
+        fn stop_if_generation_only_stops_matching_generation() {
+            let slot = Slot::new();
+            let first = FakeHandle {
+                stopped: Arc::new(AtomicBool::new(false)),
+                exits: Arc::new(AtomicBool::new(true)),
+            };
+            slot.ensure(start_with(first.clone())).unwrap();
+            let gen1 = slot.current_generation().unwrap();
+
+            assert!(!slot.stop_if_generation(gen1 + 99));
+            assert!(!first.stopped.load(Ordering::SeqCst));
+            assert!(slot.ready());
+
+            assert!(slot.stop_if_generation(gen1));
+            assert!(first.stopped.load(Ordering::SeqCst));
+            assert!(!slot.ready());
+
+            let second = FakeHandle {
+                stopped: Arc::new(AtomicBool::new(false)),
+                exits: Arc::new(AtomicBool::new(true)),
+            };
+            slot.ensure(start_with(second.clone())).unwrap();
+            let gen2 = slot.current_generation().unwrap();
+            assert_ne!(gen1, gen2);
+
+            // Stale revocation for gen1 must not disturb gen2.
+            assert!(!slot.stop_if_generation(gen1));
+            assert!(!second.stopped.load(Ordering::SeqCst));
+            assert!(slot.ready());
+        }
+
+        #[test]
         fn unhealthy_handle_invokes_teardown_hook_before_rebuilding() {
             #[derive(Clone)]
             struct LiveHandle {
@@ -1203,11 +1266,15 @@ mod macos_impl {
     struct WatchdogState {
         shutdown: bool,
         wake_generation: u64,
+        pending_revoke_hotkey_gen: Option<u64>,
+        pending_revoke_keyboard_gen: Option<u64>,
     }
 
     static WATCHDOG_STATE: Mutex<WatchdogState> = Mutex::new(WatchdogState {
         shutdown: false,
         wake_generation: 0,
+        pending_revoke_hotkey_gen: None,
+        pending_revoke_keyboard_gen: None,
     });
     static WATCHDOG_CONDVAR: Condvar = Condvar::new();
     static WATCHDOG_THREAD: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
@@ -1253,6 +1320,22 @@ mod macos_impl {
         WATCHDOG_CONDVAR.notify_all();
     }
 
+    pub(super) fn request_generation_revocation(
+        hotkey_gen: Option<u64>,
+        keyboard_gen: Option<u64>,
+    ) {
+        if let Ok(mut state) = WATCHDOG_STATE.lock() {
+            if hotkey_gen.is_some() {
+                state.pending_revoke_hotkey_gen = hotkey_gen;
+            }
+            if keyboard_gen.is_some() {
+                state.pending_revoke_keyboard_gen = keyboard_gen;
+            }
+            state.wake_generation = state.wake_generation.wrapping_add(1);
+        }
+        WATCHDOG_CONDVAR.notify_all();
+    }
+
     fn watchdog_loop<R: Runtime>(app: AppHandle<R>) {
         const HEALTHY_DELAY: Duration = Duration::from_secs(10);
         const RETRY_DELAYS: [Duration; 4] = [
@@ -1265,17 +1348,24 @@ mod macos_impl {
         let mut previous_ax = super::accessibility_permission_state() == PermissionState::Granted;
 
         loop {
-            let snapshot = {
-                let Ok(state) = WATCHDOG_STATE.lock() else {
+            let (wake_gen, pending_hk, pending_kb) = {
+                let Ok(mut state) = WATCHDOG_STATE.lock() else {
                     return;
                 };
                 if state.shutdown {
                     return;
                 }
-                (state.wake_generation, state.shutdown)
+                (
+                    state.wake_generation,
+                    state.pending_revoke_hotkey_gen.take(),
+                    state.pending_revoke_keyboard_gen.take(),
+                )
             };
-            if snapshot.1 {
-                return;
+
+            if pending_hk.is_some() || pending_kb.is_some() {
+                if let Ok(_recovery) = super::RECOVERY.lock() {
+                    super::teardown_revoked_taps_under_recovery(&app, pending_hk, pending_kb);
+                }
             }
 
             let ax_granted = super::accessibility_permission_state() == PermissionState::Granted;
@@ -1289,21 +1379,20 @@ mod macos_impl {
 
             if ax_granted && monitors_ready {
                 retry_index = 0;
-                wait_for_watchdog(snapshot.0, HEALTHY_DELAY);
+                wait_for_watchdog(wake_gen, HEALTHY_DELAY);
                 continue;
             }
 
             if !ax_granted {
+                let observed_hk = app
+                    .try_state::<hotkey_listener::HotkeyListenerState>()
+                    .and_then(|hotkey| hotkey.tap_slot().current_generation());
+                let observed_kb = app
+                    .try_state::<keyboard_monitor::KeyboardMonitorState>()
+                    .and_then(|keyboard| keyboard.tap_slot().current_generation());
                 if let Ok(_recovery) = super::RECOVERY.lock() {
-                    if let (Some(hotkey), Some(keyboard)) = (
-                        app.try_state::<hotkey_listener::HotkeyListenerState>(),
-                        app.try_state::<keyboard_monitor::KeyboardMonitorState>(),
-                    ) {
-                        super::teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
-                        keyboard.stop_tap();
-                    }
+                    super::teardown_revoked_taps_under_recovery(&app, observed_hk, observed_kb);
                 }
-                super::wake_watchdog();
             } else if let Err(error) = super::ensure_input_monitors_blocking(app.clone()) {
                 log::warn!("[permission-health] Monitor recovery failed: {error}");
             }
@@ -1313,7 +1402,7 @@ mod macos_impl {
             let generation = WATCHDOG_STATE
                 .lock()
                 .map(|state| state.wake_generation)
-                .unwrap_or(snapshot.0);
+                .unwrap_or(wake_gen);
             wait_for_watchdog(generation, delay);
         }
     }
@@ -1371,17 +1460,40 @@ pub(crate) fn teardown_hotkey_tap_and_abort<R: Runtime>(
     app: &AppHandle<R>,
     disable_tap: impl FnOnce(),
 ) {
-    let (was_pressed, was_voice_active) = if let Some(hotkey) =
+    teardown_hotkey_tap_and_abort_if(app, || {
+        disable_tap();
+        true
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn teardown_hotkey_tap_and_abort_if<R: Runtime>(
+    app: &AppHandle<R>,
+    disable_tap: impl FnOnce() -> bool,
+) {
+    let snapshot = if let Some(hotkey) =
         app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
     {
-        lifecycle::disable_with_gate(hotkey.tap_event_gate(), disable_tap, || {
-            let snapshot = hotkey.tap_activity_snapshot();
-            hotkey.prepare_tap_recovery();
-            snapshot
-        })
+        lifecycle::disable_with_gate(
+            hotkey.tap_event_gate(),
+            || {},
+            || {
+                if !disable_tap() {
+                    return None;
+                }
+                let activity = hotkey.tap_activity_snapshot();
+                hotkey.prepare_tap_recovery();
+                Some(activity)
+            },
+        )
+    } else if disable_tap() {
+        Some((false, false))
     } else {
-        disable_tap();
-        (false, false)
+        None
+    };
+
+    let Some((was_pressed, was_voice_active)) = snapshot else {
+        return;
     };
     let had_recording = app
         .try_state::<crate::plugins::audio_recorder::AudioRecorderState>()
@@ -1390,6 +1502,36 @@ pub(crate) fn teardown_hotkey_tap_and_abort<R: Runtime>(
 
     if was_pressed || was_voice_active || had_recording {
         let _ = tauri::Emitter::emit(app, "escape:pressed", ());
+    }
+}
+
+/// Must be called while holding `RECOVERY`. Re-verifies AX state under the lock so a stale
+/// revocation observed before acquiring `RECOVERY` can only tear down the exact stale tap
+/// generation, never a newer tap created after permission was re-granted.
+#[cfg(target_os = "macos")]
+fn teardown_revoked_taps_under_recovery<R: Runtime>(
+    app: &AppHandle<R>,
+    expected_hotkey_gen: Option<u64>,
+    expected_keyboard_gen: Option<u64>,
+) {
+    let still_denied = accessibility_permission_state() != PermissionState::Granted;
+    if let Some(hotkey) = app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>() {
+        if still_denied {
+            teardown_hotkey_tap_and_abort(app, || hotkey.stop_tap());
+        } else if let Some(expected) = expected_hotkey_gen {
+            teardown_hotkey_tap_and_abort_if(app, || {
+                hotkey.tap_slot().stop_if_generation(expected)
+            });
+        }
+    }
+    if let Some(keyboard) =
+        app.try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
+    {
+        if still_denied {
+            keyboard.stop_tap();
+        } else if let Some(expected) = expected_keyboard_gen {
+            let _ = keyboard.tap_slot().stop_if_generation(expected);
+        }
     }
 }
 
@@ -1402,19 +1544,18 @@ pub fn get_permission_status<R: Runtime>(app: AppHandle<R>) -> PermissionStatus 
         let microphone = microphone_permission_state();
 
         if accessibility == PermissionState::Denied {
+            let observed_hk = app
+                .try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
+                .and_then(|hotkey| hotkey.tap_slot().current_generation());
+            let observed_kb = app
+                .try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
+                .and_then(|keyboard| keyboard.tap_slot().current_generation());
             if let Ok(_recovery) = RECOVERY.try_lock() {
-                if let Some(hotkey) =
-                    app.try_state::<crate::plugins::hotkey_listener::HotkeyListenerState>()
-                {
-                    teardown_hotkey_tap_and_abort(&app, || hotkey.stop_tap());
-                }
-                if let Some(keyboard) =
-                    app.try_state::<crate::plugins::keyboard_monitor::KeyboardMonitorState>()
-                {
-                    keyboard.stop_tap();
-                }
+                teardown_revoked_taps_under_recovery(&app, observed_hk, observed_kb);
+                wake_watchdog();
+            } else {
+                macos_impl::request_generation_revocation(observed_hk, observed_kb);
             }
-            wake_watchdog();
         }
 
         PermissionStatus {
