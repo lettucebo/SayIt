@@ -1,7 +1,7 @@
 # API Contracts — Backend (Tauri)
 
 > Frontend → Rust 的 Tauri Commands · Rust → Frontend 的 Tauri Events
-> 掃描日期：2026-07-29 · 版本：0.14.0
+> 掃描日期：2026-12-12 · 版本：1.2.5
 > Authoritative source：`src-tauri/src/lib.rs` 的 `generate_handler!` macro + `.github/copilot-instructions.md` IPC 契約表
 
 ---
@@ -10,7 +10,7 @@
 
 | 軌道                       | 數量    | 來源                                                                        |
 | -------------------------- | ------- | --------------------------------------------------------------------------- |
-| Tauri Commands             | **52**  | `lib.rs::run()` 的 `generate_handler!` macro                                |
+| Tauri Commands             | **53**  | `lib.rs::run()` 的 `generate_handler!` macro                                |
 | Rust → Frontend Events     | **13**  | Rust 端 `emit()` 的事件名（前端常數在 `useTauriEvents.ts`）                 |
 | Frontend-only Events       | **9**   | `src/composables/useTauriEvents.ts`                                         |
 
@@ -26,7 +26,7 @@
 > - 下方 `invoke(...)` 範例中的參數是**前端實際要傳的鍵名**，一律 **camelCase**（Tauri 會轉成 Rust 的 snake_case）。例如 Rust 的 `api_key` / `file_path` / `restore_clipboard`，前端要寫 `apiKey` / `filePath` / `restoreClipboard`。
 > - Rust 簽章中的 `app: AppHandle`、`state: State<T>` 由 **Tauri 自動注入**，呼叫端**不要傳**。表格中的「簽名」欄列的是 Rust 端簽章（含注入參數），`invoke(...)` 範例則只列呼叫端該傳的東西。
 
-### 2.1 系統與生命週期（8 個）
+### 2.1 系統與生命週期（9 個）
 
 #### `set_file_logging_enabled`
 ```ts
@@ -94,6 +94,15 @@ invoke('is_debug_build') → boolean
 - **呼叫端**：`useSettingsStore.initializeAutoStart()`
 - **用途**：讓前端判斷是否為 debug 建置，藉此**跳過「首次啟動自動註冊開機自啟動」**。autostart 的登錄值名稱取自 productName、與 identifier 無關，所有建置共用同一把（Windows 為 `HKCU\...\Run\SayIt`）；debug 建置若自動註冊，會把開機自啟動指向帶 console 的開發執行檔並蓋掉正式版。
 - **為何不用前端判斷**：`tauri build --debug` 的前端是 production bundle（`import.meta.env.DEV` 為 false），但 Rust 仍是 debug。此 command 與 `main.rs` 決定是否隱藏 console 的條件同源。
+
+#### `get_build_arch`
+```ts
+invoke('get_build_arch') → string
+```
+- **Rust 位置**：`lib.rs`（`std::env::consts::ARCH`）
+- **呼叫端**：`src/composables/useAppVersion.ts`
+- **用途**：回傳實際 Rust target architecture（例如 `aarch64` / `x86_64`），供 Sidebar 顯示 `ARM64` / `x64`。架構只在 runtime 查詢，避免把不同架構字串寫進 Vite bundle 而破壞各平台共用 chunk hash / Sentry sourcemap。
+- **錯誤**：此 command 固定成功；前端仍對 invoke 失敗降級為只顯示版本號。
 
 ### 2.2 熱鍵（8 個 · `plugins/hotkey_listener.rs`，`update_hotkey_config` 在 `lib.rs`）
 

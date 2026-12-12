@@ -26,6 +26,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useFeedbackMessage } from "./composables/useFeedbackMessage";
+import { useAppVersion } from "./composables/useAppVersion";
 import InlineFeedback from "./components/InlineFeedback.vue";
 import { listenToEvent, VOCABULARY_CHANGED } from "./composables/useTauriEvents";
 import { useSettingsStore } from "./stores/useSettingsStore";
@@ -49,8 +50,7 @@ import {
   SidebarProvider,
 } from "@/components/ui/sidebar";
 
-declare const __APP_VERSION_LABEL__: string;
-const appVersionLabel = __APP_VERSION_LABEL__;
+const { appVersionLabel } = useAppVersion();
 const { t } = useI18n();
 
 const navItems = computed(() => [

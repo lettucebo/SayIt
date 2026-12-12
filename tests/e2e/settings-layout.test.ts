@@ -12,17 +12,22 @@ import {
  */
 const SETTINGS_URL = "/main-window.html#/settings";
 
-test("[P1] Sidebar 版本號旁應顯示目前 build 架構", async ({ page }) => {
-  await installTauriMock(page, { storeValues: { selectedLocale: "zh-TW" } });
-  await page.goto(SETTINGS_URL);
+for (const [buildArch, architecture] of [
+  ["aarch64", "ARM64"],
+  ["x86_64", "x64"],
+] as const) {
+  test(`[P1] Sidebar 版本號旁應顯示 ${architecture} build 架構`, async ({ page }) => {
+    await installTauriMock(page, {
+      storeValues: { selectedLocale: "zh-TW" },
+      buildArch,
+    });
+    await page.goto(SETTINGS_URL);
 
-  const architecture =
-    { arm64: "ARM64", x64: "x64", ia32: "x86" }[process.arch] ??
-    process.arch;
-  await expect(page.getByTestId("app-version")).toHaveText(
-    new RegExp(`^v\\d+\\.\\d+\\.\\d+ \\(${architecture}\\)$`),
-  );
-});
+    await expect(page.getByTestId("app-version")).toHaveText(
+      new RegExp(`^v\\d+\\.\\d+\\.\\d+ \\(${architecture}\\)$`),
+    );
+  });
+}
 
 const MODEL_GRID_TESTID_LIST = [
   "whisper-provider-group",

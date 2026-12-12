@@ -44,8 +44,8 @@ function canonicalItems(messages: Messages): string[] {
 
 describe("FeatureGuideView 更新亮點卡片", () => {
   beforeEach(() => {
-    // vitest 未套用 vite define，須手動注入版本標籤，否則 mount 會 ReferenceError。
-    vi.stubGlobal("__APP_VERSION_LABEL__", "9.9.9 (ARM64)");
+    // vitest 未套用 vite define，須手動注入版本號，否則 mount 會 ReferenceError。
+    vi.stubGlobal("__APP_VERSION__", "9.9.9");
     mocks.open.mockReset();
     mocks.open.mockResolvedValue(undefined);
   });
@@ -54,7 +54,7 @@ describe("FeatureGuideView 更新亮點卡片", () => {
     vi.unstubAllGlobals();
   });
 
-  it("[P1] 更新亮點卡片應是頁面第一個元素並顯示當下版本與架構", () => {
+  it("[P1] 更新亮點卡片應是頁面第一個元素並顯示當下版本號", () => {
     const wrapper = mount(FeatureGuideView, {
       global: { plugins: [createTestI18n()] },
     });
@@ -63,7 +63,8 @@ describe("FeatureGuideView 更新亮點卡片", () => {
     expect(first?.getAttribute("data-testid")).toBe("whats-new");
 
     const card = wrapper.get('[data-testid="whats-new"]');
-    expect(card.text()).toContain("9.9.9 (ARM64)");
+    expect(card.text()).toContain("9.9.9");
+    expect(card.text()).not.toContain("ARM64");
   });
 
   it("[P2] 應依序渲染 upgradeNotice 的每個 item，且不出現未翻譯的 key", () => {
@@ -96,7 +97,8 @@ describe("FeatureGuideView 更新亮點卡片", () => {
     await nextTick();
 
     const card = wrapper.get('[data-testid="whats-new"]');
-    expect(card.text()).toContain("What's new in v9.9.9 (ARM64)");
+    expect(card.text()).toContain("What's new in v9.9.9");
+    expect(card.text()).not.toContain("ARM64");
     const items = wrapper
       .findAll('[data-testid="whats-new"] li')
       .map((li) => li.text());

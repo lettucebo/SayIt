@@ -160,6 +160,11 @@ fn is_debug_build() -> bool {
     cfg!(debug_assertions)
 }
 
+#[command]
+fn get_build_arch() -> &'static str {
+    std::env::consts::ARCH
+}
+
 /// HUD 視窗邏輯寬度（pixels），對應前端 CSS 470px
 const HUD_WINDOW_WIDTH_LOGICAL: f64 = 470.0;
 
@@ -551,6 +556,7 @@ pub fn run() {
             plugins::hud_window::set_hud_visibility,
             get_os_theme,
             is_debug_build,
+            get_build_arch,
             plugins::audio_control::mute_system_audio,
             plugins::audio_control::restore_system_audio,
             plugins::clipboard_paste::capture_target_window,
@@ -857,6 +863,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_arch_matches_rust_target_architecture() {
+        assert!(!get_build_arch().is_empty());
+        assert_eq!(get_build_arch(), std::env::consts::ARCH);
+    }
 
     #[cfg(target_os = "windows")]
     #[test]
