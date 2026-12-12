@@ -18,6 +18,8 @@ export interface StopRecordingResult {
 
 export interface TranscriptionResult {
   rawText: string;
+  /** Duration of the audio actually submitted after optional first-send VAD trimming. */
+  sentAudioDurationMs: number;
   transcriptionDurationMs: number;
   /** Whisper 提供 segment-level no-speech 機率；Gemini 無此信號時為 null
    *  （幻覺偵測 Layer 2b 僅在有值時執行）。 */
