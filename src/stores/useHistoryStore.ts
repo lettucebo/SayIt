@@ -769,11 +769,16 @@ export const useHistoryStore = defineStore("history", () => {
     const whisperRawText = result.rawText;
 
     // HTTP 成功即計費（不論轉錄內容）→ 記錄 whisper 用量
-    recordWhisperUsage(record.id, record.recordingDurationMs, model, {
-      promptTokens: result.promptTokens,
-      completionTokens: result.completionTokens,
-      totalTokens: result.totalTokens,
-    });
+    recordWhisperUsage(
+      record.id,
+      Math.round(result.sentAudioDurationMs ?? record.recordingDurationMs),
+      model,
+      {
+        promptTokens: result.promptTokens,
+        completionTokens: result.completionTokens,
+        totalTokens: result.totalTokens,
+      },
+    );
 
     // 空轉錄或幻覺 → 保留 failed、不覆寫原文
     const isEmpty = !whisperRawText || !whisperRawText.trim();

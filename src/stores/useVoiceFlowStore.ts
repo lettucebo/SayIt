@@ -937,6 +937,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
     record: TranscriptionRecord;
     chatUsage: ChatUsageData | null;
     transcriptionUsage?: TranscriptionUsageSnapshot | null;
+    sentAudioDurationMs?: number;
     skipRecordSaving?: boolean;
     convertFinalSimplifiedToTraditional?: boolean;
   }): Promise<string | null> {
@@ -978,6 +979,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             params.record,
             params.chatUsage,
             params.transcriptionUsage,
+            params.sentAudioDurationMs,
           );
         });
       }
@@ -1018,10 +1020,13 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
     record: TranscriptionRecord,
     chatUsage: ChatUsageData | null,
     transcriptionUsage?: TranscriptionUsageSnapshot | null,
+    sentAudioDurationMs?: number,
   ) {
     const historyStore = useHistoryStore();
     const settingsStore = useSettingsStore();
-    const roundedAudioMs = record.recordingDurationMs;
+    const roundedAudioMs = Math.round(
+      sentAudioDurationMs ?? record.recordingDurationMs,
+    );
     // 優先用請求當下的快照；沒有快照才回退讀設定（例如舊路徑）。
     // Gemini 有自己的固定模型，不可記成 Whisper 模型。
     const transcriptionModel =
@@ -1615,6 +1620,8 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
           recordingDurationMs,
           transcriptionDurationMs: result.transcriptionDurationMs,
           audioFilePath,
+          sentAudioDurationMs: result.sentAudioDurationMs,
+          transcriptionUsage,
         });
         return;
       }
@@ -1756,6 +1763,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             record,
             chatUsage: enhanceResult.usage,
             transcriptionUsage,
+            sentAudioDurationMs: result.sentAudioDurationMs,
             convertFinalSimplifiedToTraditional:
               !finalAnomaly.isAnomaly && convertFinalEnhancedOutput,
           });
@@ -1801,6 +1809,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
               getEnhancementErrorUsage(enhanceError),
             ),
             transcriptionUsage,
+            sentAudioDurationMs: result.sentAudioDurationMs,
           });
         }
       } else {
@@ -1822,6 +1831,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
           record,
           chatUsage: null,
           transcriptionUsage,
+          sentAudioDurationMs: result.sentAudioDurationMs,
         });
 
         writeInfoLog(
@@ -1875,6 +1885,8 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
     recordingDurationMs: number;
     transcriptionDurationMs: number;
     audioFilePath: string | null;
+    sentAudioDurationMs: number;
+    transcriptionUsage: TranscriptionUsageSnapshot;
   }) {
     transitionTo("editing", t("voiceFlow.editing"));
     const editStartTime = performance.now();
@@ -1929,6 +1941,8 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
         successMessage: t("voiceFlow.editSuccess"),
         record,
         chatUsage: editResult.usage,
+        transcriptionUsage: params.transcriptionUsage,
+        sentAudioDurationMs: params.sentAudioDurationMs,
       });
 
       writeInfoLog(
@@ -2140,7 +2154,9 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             successMessage: t("voiceFlow.pasteSuccess"),
             record,
             chatUsage: enhanceResult.usage,
+            transcriptionUsage: retryTranscriptionUsage,
             skipRecordSaving: true,
+            sentAudioDurationMs: result.sentAudioDurationMs,
             convertFinalSimplifiedToTraditional:
               !enhanceResult.wasAnomalous && convertFinalEnhancedOutput,
           });
@@ -2165,6 +2181,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
                 record,
                 enhanceResult.usage,
                 retryTranscriptionUsage,
+                result.sentAudioDurationMs,
               );
             })
             .catch((err) =>
@@ -2202,7 +2219,9 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             ...getEnhancementFallbackFeedback(enhanceError, true),
             record: fallbackRecord,
             chatUsage: failedChatUsage,
+            transcriptionUsage: retryTranscriptionUsage,
             skipRecordSaving: true,
+            sentAudioDurationMs: result.sentAudioDurationMs,
           });
           if (!pasteText) return;
 
@@ -2224,6 +2243,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
                 fallbackRecord,
                 failedChatUsage,
                 retryTranscriptionUsage,
+                result.sentAudioDurationMs,
               );
             })
             .catch((err) =>
@@ -2251,7 +2271,9 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
           successMessage: t("voiceFlow.pasteSuccess"),
           record,
           chatUsage: null,
+          transcriptionUsage: retryTranscriptionUsage,
           skipRecordSaving: true,
+          sentAudioDurationMs: result.sentAudioDurationMs,
         });
         if (!pasteText) return;
 
@@ -2267,7 +2289,12 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             charCount: pasteText.length,
           })
           .then(() => {
-            saveApiUsageRecordList(record, null, retryTranscriptionUsage);
+            saveApiUsageRecordList(
+              record,
+              null,
+              retryTranscriptionUsage,
+              result.sentAudioDurationMs,
+            );
           })
           .catch((err) =>
             writeErrorLog(

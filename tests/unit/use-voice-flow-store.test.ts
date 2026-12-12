@@ -69,8 +69,14 @@ const {
         case "transcribe_audio":
           return {
             rawText: "測試轉錄",
+            sentAudioDurationMs: 2500,
             transcriptionDurationMs: 320,
             noSpeechProbability: 0.01,
+            peakEnergyLevel: 0,
+            rmsEnergyLevel: 0,
+            promptTokens: null,
+            completionTokens: null,
+            totalTokens: null,
           };
         case "get_hud_target_position":
           return { monitorKey: "test", x: 100, y: 0 };
@@ -348,9 +354,22 @@ function createDeferredPromise<T>() {
 
 const DEFAULT_TRANSCRIBE_RESULT = {
   rawText: "測試轉錄",
+  sentAudioDurationMs: 2500,
   transcriptionDurationMs: 320,
   noSpeechProbability: 0.01,
+  peakEnergyLevel: 0,
+  rmsEnergyLevel: 0,
+  promptTokens: null,
+  completionTokens: null,
+  totalTokens: null,
 };
+
+async function normalizeTranscriptionResult(result: unknown) {
+  const resolved =
+    result instanceof Promise ? await result : (result as object | null);
+  if (!resolved || typeof resolved !== "object") return resolved;
+  return { ...DEFAULT_TRANSCRIBE_RESULT, ...resolved };
+}
 
 function createMockInvokeHandler(options?: {
   transcribeResult?: unknown;
@@ -378,17 +397,13 @@ function createMockInvokeHandler(options?: {
       case "transcribe_audio":
         if (options?.transcribeError) throw options.transcribeError;
         if (options?.transcribeResult !== undefined) {
-          return options.transcribeResult instanceof Promise
-            ? await options.transcribeResult
-            : options.transcribeResult;
+          return normalizeTranscriptionResult(options.transcribeResult);
         }
         return DEFAULT_TRANSCRIBE_RESULT;
       case "retranscribe_from_file":
         if (options?.retranscribeError) throw options.retranscribeError;
         if (options?.retranscribeResult !== undefined) {
-          return options.retranscribeResult instanceof Promise
-            ? await options.retranscribeResult
-            : options.retranscribeResult;
+          return normalizeTranscriptionResult(options.retranscribeResult);
         }
         return DEFAULT_TRANSCRIBE_RESULT;
       case "get_hud_target_position":
@@ -699,8 +714,12 @@ describe("useVoiceFlowStore", () => {
         return createMockInvokeHandler({
           transcribeResult: {
             rawText: "翻譯成簡體中文",
+            sentAudioDurationMs: 1400,
             transcriptionDurationMs: 400,
             noSpeechProbability: 0.01,
+            promptTokens: 41,
+            completionTokens: 3,
+            totalTokens: 44,
           },
         })(cmd, args);
       });
@@ -726,6 +745,16 @@ describe("useVoiceFlowStore", () => {
       const saved = mockAddTranscription.mock.calls.at(-1)?.[0];
       expect(saved.isEditMode).toBe(true);
       expect(saved.processedText).toBe("请把会议改到星期五");
+      await vi.waitFor(() => {
+        expect(mockAddApiUsage).toHaveBeenCalledTimes(1);
+      });
+      expect(mockAddApiUsage.mock.calls[0][0]).toMatchObject({
+        apiType: "whisper",
+        audioDurationMs: 1400,
+        promptTokens: 41,
+        completionTokens: 3,
+        totalTokens: 44,
+      });
     });
 
     it("[P0] AX 回報 noSelection 應走一般聽寫、全程不模擬 Cmd+C", async () => {
@@ -962,6 +991,7 @@ describe("useVoiceFlowStore", () => {
       createMockInvokeHandler({
         transcribeResult: {
           rawText: "",
+          sentAudioDurationMs: 0,
           transcriptionDurationMs: 280,
           noSpeechProbability: 1.0,
         },
@@ -2809,6 +2839,7 @@ describe("useVoiceFlowStore", () => {
       const record = mockAddTranscription.mock.calls[0][0];
       expect(record.status).toBe("failed");
       expect(record.rawText).toBe("");
+      expect(mockAddApiUsage).not.toHaveBeenCalled();
     });
 
     it("[P0] addTranscription 失敗不應影響主流程（fire-and-forget）", async () => {
@@ -2854,6 +2885,40 @@ describe("useVoiceFlowStore", () => {
   // ==========================================================================
 
   describe("API Usage 記錄", () => {
+    it("[P0] Whisper 用量應使用送出時長、歷史保留原始錄音時長", async () => {
+      mockInvoke.mockImplementation(
+        createMockInvokeHandler({
+          transcribeResult: {
+            rawText: "短文字",
+            sentAudioDurationMs: 1234.4,
+            transcriptionDurationMs: 200,
+            noSpeechProbability: 0.01,
+          },
+        }),
+      );
+
+      const store = useVoiceFlowStore();
+      await store.initialize();
+      triggerHotkeyEvent("hotkey:pressed");
+      await vi.waitFor(() => {
+        expect(mockInvoke).toHaveBeenCalledWith("start_recording", {
+          deviceName: "",
+        });
+      });
+      triggerHotkeyEvent("hotkey:released");
+      await vi.waitFor(() => {
+        expect(mockAddApiUsage).toHaveBeenCalledTimes(1);
+      });
+
+      expect(mockAddTranscription.mock.calls[0][0].recordingDurationMs).toBe(
+        2500,
+      );
+      expect(mockAddApiUsage.mock.calls[0][0]).toMatchObject({
+        apiType: "whisper",
+        audioDurationMs: 1234,
+      });
+    });
+
     it("[P0] 跳過 AI 路徑應只呼叫 addApiUsage 一次（Whisper）", async () => {
       mockInvoke.mockImplementation(
         createMockInvokeHandler({

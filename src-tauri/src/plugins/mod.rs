@@ -13,3 +13,4 @@ pub mod secret_store;
 pub mod sound_feedback;
 pub mod text_field_reader;
 pub mod transcription;
+pub mod vad;

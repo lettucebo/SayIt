@@ -79,6 +79,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": [
+      "resources/silero_vad.LICENSE"
+    ],
     "macOS": {
       "entitlements": "./Entitlements.plist"
     }

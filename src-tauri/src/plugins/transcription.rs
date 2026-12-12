@@ -1,10 +1,12 @@
+use std::io::Cursor;
+use std::sync::{atomic::Ordering, Arc};
 use std::time::{Duration, Instant};
 
 use tauri::{command, State};
 
 use base64::Engine;
 
-use super::audio_recorder::AudioRecorderState;
+use super::{audio_recorder::AudioRecorderState, vad};
 
 // ========== Constants ==========
 
@@ -130,6 +132,7 @@ impl serde::Serialize for TranscriptionError {
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptionResult {
     pub raw_text: String,
+    pub sent_audio_duration_ms: f64,
     pub transcription_duration_ms: f64,
     /// Whisper 提供 segment-level no-speech 機率；Gemini 無此信號時為 None
     /// （前端幻覺偵測 Layer 2b 僅在有值時執行）。
@@ -956,8 +959,12 @@ fn resolve_provider(
                 deployment,
                 api_version,
                 auth_mode,
-            )?
-            .expect("provider==azure always yields Some");
+            )?;
+            let cfg = cfg.ok_or_else(|| {
+                TranscriptionError::RequestFailed(
+                    "Azure transcription configuration unexpectedly missing".to_string(),
+                )
+            })?;
             Ok(ResolvedProvider::Whisper { azure: Some(cfg) })
         }
         Some("gemini") => Ok(ResolvedProvider::Gemini),
@@ -1383,6 +1390,7 @@ async fn send_transcription_request(
         return Err(TranscriptionError::AudioTooSmall(wav_data.len()));
     }
 
+    let sent_audio_duration_ms = wav_duration_ms(&wav_data);
     let is_gemini = matches!(provider, ResolvedProvider::Gemini);
     validate_provider_audio_size(&provider, wav_data.len())?;
 
@@ -1437,9 +1445,17 @@ async fn send_transcription_request(
             } => {
                 // 最後一次嘗試 move 原始資料，clone 只發生在還有重試機會時
                 let data = if attempt < MAX_TRANSCRIPTION_ATTEMPTS {
-                    wav_data.as_ref().expect("wav_data taken early").clone()
+                    wav_data.as_ref().cloned().ok_or_else(|| {
+                        TranscriptionError::RequestFailed(
+                            "trimmed WAV was consumed before retry".to_string(),
+                        )
+                    })?
                 } else {
-                    wav_data.take().expect("wav_data taken early")
+                    wav_data.take().ok_or_else(|| {
+                        TranscriptionError::RequestFailed(
+                            "trimmed WAV was consumed before final attempt".to_string(),
+                        )
+                    })?
                 };
                 attempt_whisper_request(
                     data,
@@ -1455,7 +1471,14 @@ async fn send_transcription_request(
                 .await
             }
             TranscriptionTarget::Gemini { url } => {
-                let body = gemini_body.as_ref().expect("gemini body built").clone();
+                let body = gemini_body
+                    .as_ref()
+                    .ok_or_else(|| {
+                        TranscriptionError::RequestFailed(
+                            "Gemini request body was not prepared".to_string(),
+                        )
+                    })?
+                    .clone();
                 attempt_gemini_request(body, transcription_state, &api_key, url).await
             }
             TranscriptionTarget::Mai {
@@ -1466,9 +1489,17 @@ async fn send_transcription_request(
                 model,
             } => {
                 let data = if attempt < MAX_TRANSCRIPTION_ATTEMPTS {
-                    wav_data.as_ref().expect("wav_data taken early").clone()
+                    wav_data.as_ref().cloned().ok_or_else(|| {
+                        TranscriptionError::RequestFailed(
+                            "trimmed WAV was consumed before retry".to_string(),
+                        )
+                    })?
                 } else {
-                    wav_data.take().expect("wav_data taken early")
+                    wav_data.take().ok_or_else(|| {
+                        TranscriptionError::RequestFailed(
+                            "trimmed WAV was consumed before final attempt".to_string(),
+                        )
+                    })?
                 };
                 attempt_mai_request(
                     data,
@@ -1499,6 +1530,7 @@ async fn send_transcription_request(
                 );
                 return Ok(TranscriptionResult {
                     raw_text,
+                    sent_audio_duration_ms,
                     transcription_duration_ms,
                     no_speech_probability,
                     // Live path doesn't compute energy here; retranscribe_from_file fills these in.
@@ -1541,7 +1573,34 @@ async fn send_transcription_request(
         }
     }
 
-    unreachable!("retry loop always returns within MAX_TRANSCRIPTION_ATTEMPTS")
+    Err(TranscriptionError::RequestFailed(
+        "transcription retry loop exhausted unexpectedly".to_string(),
+    ))
+}
+
+pub(crate) fn wav_duration_ms(wav_data: &[u8]) -> f64 {
+    match hound::WavReader::new(Cursor::new(wav_data)) {
+        Ok(reader) => {
+            let spec = reader.spec();
+            if spec.sample_rate == 0 {
+                log::warn!("[transcription] WAV sample rate was zero; estimating duration");
+                estimated_wav_duration_ms(wav_data)
+            } else {
+                f64::from(reader.duration()) / f64::from(spec.sample_rate) * 1_000.0
+            }
+        }
+        Err(error) => {
+            log::warn!(
+                "[transcription] Failed to parse WAV duration ({error}); estimating from 16 kHz 16-bit mono bytes"
+            );
+            estimated_wav_duration_ms(wav_data)
+        }
+    }
+}
+
+fn estimated_wav_duration_ms(wav_data: &[u8]) -> f64 {
+    let pcm_bytes = wav_data.len().saturating_sub(44);
+    pcm_bytes as f64 / (16_000.0 * 2.0) * 1_000.0
 }
 
 /// Locate the byte offset of the PCM samples (start of the "data" sub-chunk body)
@@ -1597,6 +1656,39 @@ fn compute_wav_energy(wav_data: &[u8]) -> (f32, f32) {
 
 // ========== Commands ==========
 
+async fn transcribe_wav(original: &Arc<Vec<u8>>) -> Option<Vec<u8>> {
+    let vad_input = Arc::clone(original);
+    match tokio::task::spawn_blocking(move || vad::prepare_wav(vad_input.as_slice())).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            log::warn!("[vad] VAD worker failed ({error}); sending original audio unchanged");
+            Some(original.as_ref().clone())
+        }
+    }
+}
+
+fn restore_wav_buffer_if_generation_unchanged(
+    state: &AudioRecorderState,
+    original: &[u8],
+    taken_generation: u64,
+) -> Result<bool, TranscriptionError> {
+    let mut guard = state
+        .wav_buffer
+        .lock()
+        .map_err(|_| TranscriptionError::LockPoisoned)?;
+    if state.wav_generation.load(Ordering::Acquire) != taken_generation || guard.is_some() {
+        return Ok(false);
+    }
+    *guard = Some(original.to_vec());
+    Ok(true)
+}
+
+fn read_retranscription_wav(file_path: &str) -> Result<Vec<u8>, TranscriptionError> {
+    std::fs::read(file_path).map_err(|error| {
+        TranscriptionError::RequestFailed(format!("Failed to read WAV file: {error}"))
+    })
+}
+
 #[command]
 #[allow(clippy::too_many_arguments)]
 pub async fn transcribe_audio(
@@ -1628,21 +1720,35 @@ pub async fn transcribe_audio(
         transcribe_style,
     )?;
 
-    // Take WAV data from shared state (consume it).
-    // Provider 上限先驗證，超限時不消耗 buffer（使用者改設定後仍可重試）。
-    let wav_data = {
+    let started_at = Instant::now();
+    let (original_wav, taken_generation) = {
         let mut guard = state
             .wav_buffer
             .lock()
             .map_err(|_| TranscriptionError::LockPoisoned)?;
-        if let Some(len) = guard.as_ref().map(Vec::len) {
-            validate_provider_audio_size(&resolved, len)?;
-        }
-        guard.take().ok_or(TranscriptionError::NoAudioData)?
+        let wav_data = guard.take().ok_or(TranscriptionError::NoAudioData)?;
+        let generation = state.wav_generation.load(Ordering::Acquire);
+        (wav_data, generation)
+    };
+    let original_wav = Arc::new(original_wav);
+    let Some(prepared_wav) = transcribe_wav(&original_wav).await else {
+        let transcription_duration_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
+        return Ok(TranscriptionResult {
+            raw_text: String::new(),
+            sent_audio_duration_ms: 0.0,
+            transcription_duration_ms,
+            no_speech_probability: Some(1.0),
+            peak_energy_level: 0.0,
+            rms_energy_level: 0.0,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+        });
     };
 
-    send_transcription_request(
-        wav_data,
+    let vad_duration_ms = started_at.elapsed().as_secs_f64() * 1_000.0;
+    let request_result = send_transcription_request(
+        prepared_wav,
         &transcription_state,
         api_key,
         vocabulary_term_list,
@@ -1650,7 +1756,33 @@ pub async fn transcribe_audio(
         language,
         resolved,
     )
-    .await
+    .await;
+
+    if matches!(
+        &request_result,
+        Err(TranscriptionError::FileTooLarge { .. })
+    ) {
+        match restore_wav_buffer_if_generation_unchanged(
+            &state,
+            original_wav.as_slice(),
+            taken_generation,
+        ) {
+            Ok(true) => log::warn!(
+                "[transcription] Prepared WAV still exceeded provider limit; restored original WAV buffer for retry"
+            ),
+            Ok(false) => log::warn!(
+                "[transcription] Prepared WAV exceeded provider limit; original buffer was not restored because recording generation changed"
+            ),
+            Err(error) => log::warn!(
+                "[transcription] Prepared WAV exceeded provider limit and original buffer could not be restored: {error}"
+            ),
+        }
+    }
+
+    request_result.map(|mut result| {
+        result.transcription_duration_ms += vad_duration_ms;
+        result
+    })
 }
 
 #[command]
@@ -1684,10 +1816,8 @@ pub async fn retranscribe_from_file(
         transcribe_style,
     )?;
 
-    // 注意：std::fs::read 是同步 I/O，但 WAV 檔案通常很小（< 1MB），
-    // 在 Tauri command 的 async context 中可接受。
-    let wav_data = std::fs::read(&file_path)
-        .map_err(|e| TranscriptionError::RequestFailed(format!("Failed to read WAV file: {e}")))?;
+    // 這是 HUD／歷史的人工重送逃生口：刻意直接讀原 WAV，不套 Silero VAD。
+    let wav_data = read_retranscription_wav(&file_path)?;
 
     // provider-aware 大小檢查提前到能量掃描之前：超大檔不必先花 CPU 掃描全部樣本
     validate_provider_audio_size(&resolved, wav_data.len())?;
@@ -2007,6 +2137,7 @@ mod tests {
     fn test_transcription_result_serialization() {
         let result = TranscriptionResult {
             raw_text: "hello".to_string(),
+            sent_audio_duration_ms: 250.0,
             transcription_duration_ms: 320.5,
             no_speech_probability: Some(0.01),
             peak_energy_level: 0.5,
@@ -2017,6 +2148,7 @@ mod tests {
         };
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("\"rawText\""));
+        assert!(json.contains("\"sentAudioDurationMs\""));
         assert!(json.contains("\"transcriptionDurationMs\""));
         assert!(json.contains("\"noSpeechProbability\""));
         assert!(json.contains("\"peakEnergyLevel\""));
@@ -2030,6 +2162,7 @@ mod tests {
         // 若日後誤加 skip_serializing_if，前端 `!== null` 判斷會失效、Layer 2b 假性放行。
         let result = TranscriptionResult {
             raw_text: "hi".to_string(),
+            sent_audio_duration_ms: 10.0,
             transcription_duration_ms: 10.0,
             no_speech_probability: None,
             peak_energy_level: 0.0,
@@ -2040,6 +2173,129 @@ mod tests {
         };
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("\"noSpeechProbability\":null"));
+    }
+
+    #[test]
+    fn test_wav_duration_ms_uses_encoded_sample_rate() {
+        let wav = super::super::audio_recorder::encode_wav(&vec![0_i16; 24_000], 24_000)
+            .expect("test WAV encodes");
+        assert!((wav_duration_ms(&wav) - 1_000.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_wav_duration_ms_falls_back_for_invalid_wav() {
+        let invalid = vec![0_u8; 44 + 32_000];
+        assert!((wav_duration_ms(&invalid) - 1_000.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_retranscription_reader_bypasses_vad() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/vad/speech_padded.wav"
+        );
+        let original = std::fs::read(path).expect("fixture exists");
+        let prepared = vad::prepare_wav(&original).expect("speech fixture has speech");
+        assert!(prepared.len() < original.len(), "fixture must exercise VAD");
+        assert_eq!(
+            read_retranscription_wav(path).expect("retranscription WAV reads"),
+            original
+        );
+    }
+
+    #[test]
+    fn test_live_vad_wrapper_is_shared_by_all_transcription_providers() {
+        let provider_args = [
+            (None, None, None, None, None),
+            (
+                Some("azure".to_string()),
+                Some("https://demo.openai.azure.com".to_string()),
+                Some("whisper".to_string()),
+                None,
+                Some("key".to_string()),
+            ),
+            (Some("gemini".to_string()), None, None, None, None),
+            (
+                Some("mai".to_string()),
+                Some("https://speech.cognitiveservices.azure.com".to_string()),
+                None,
+                None,
+                Some("key".to_string()),
+            ),
+        ];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test Tokio runtime");
+        let original = Arc::new(
+            std::fs::read(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/vad/speech_padded.wav"
+            ))
+            .expect("speech fixture exists"),
+        );
+
+        for (provider, endpoint, deployment, api_version, auth_mode) in provider_args {
+            let resolved = resolve_provider(
+                provider,
+                endpoint,
+                deployment,
+                api_version,
+                auth_mode,
+                None,
+                None,
+            )
+            .expect("provider resolves");
+            match resolved {
+                ResolvedProvider::Whisper { .. }
+                | ResolvedProvider::Gemini
+                | ResolvedProvider::Mai(_) => {}
+            }
+
+            let prepared = runtime
+                .block_on(transcribe_wav(&original))
+                .expect("VAD wrapper returns audio for speech");
+            assert!(
+                prepared.len() < original.len(),
+                "every live provider must share trimmed audio"
+            );
+            assert_eq!(&prepared[..4], b"RIFF");
+        }
+    }
+
+    #[test]
+    fn test_restore_wav_buffer_requires_matching_generation_and_empty_slot() {
+        let state = AudioRecorderState::new();
+        state.wav_generation.store(7, Ordering::Release);
+        let original = b"original wav".to_vec();
+
+        assert!(
+            restore_wav_buffer_if_generation_unchanged(&state, &original, 7)
+                .expect("restore succeeds")
+        );
+        assert_eq!(
+            *state.wav_buffer.lock().expect("wav lock"),
+            Some(original.clone())
+        );
+
+        *state.wav_buffer.lock().expect("wav lock") = None;
+        state.wav_generation.store(8, Ordering::Release);
+        assert!(
+            !restore_wav_buffer_if_generation_unchanged(&state, &original, 7)
+                .expect("guarded restore succeeds")
+        );
+        assert!(state.wav_buffer.lock().expect("wav lock").is_none());
+
+        state.wav_generation.store(7, Ordering::Release);
+        *state.wav_buffer.lock().expect("wav lock") = Some(b"new recording".to_vec());
+        assert!(
+            !restore_wav_buffer_if_generation_unchanged(&state, &original, 7)
+                .expect("occupied restore succeeds")
+        );
+        assert_eq!(
+            state.wav_buffer.lock().expect("wav lock").as_deref(),
+            Some(b"new recording".as_slice())
+        );
     }
 
     #[test]
