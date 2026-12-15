@@ -91,7 +91,7 @@ import {
   GEMINI_TRANSCRIPTION_MODEL,
   type MaiTranscriptionModelId,
   DEFAULT_MAI_TRANSCRIPTION_MODEL_ID,
-  LEGACY_MAI_TRANSCRIPTION_MODEL_ID,
+  RETIRED_MAI_TRANSCRIPTION_MODEL_ID,
   isMaiTranscriptionModelId,
   resolveInitialMaiTranscriptionModelId,
   getEffectiveAzureChatModelFamilyId,
@@ -1156,7 +1156,6 @@ export const useSettingsStore = defineStore("settings", () => {
       // 持久化統一由 Dashboard 的 migrateMaiTranscriptionModelDefault() 負責。
       maiTranscriptionModelId.value = resolveInitialMaiTranscriptionModelId(
         await store.get<string>("maiTranscriptionModelId"),
-        savedWhisperProviderId,
       );
       whisperProviderId.value =
         !azureEnabled.value &&
@@ -2137,10 +2136,7 @@ export const useSettingsStore = defineStore("settings", () => {
       for (const k of keys) {
         await store.delete(k);
       }
-      // 刻意「寫入預設值」而非刪除：此鍵**不存在**代表「使用者從未做過選擇」，
-      // 是啟動遷移用來分辨新舊使用者的唯一依據。若清除連線只刪鍵、記憶體卻留著
-      // 預設 v2，之後只要再切回 MAI，任何重新推導都會得到 1.5，造成 Dashboard
-      // 顯示 v2 但 HUD 實際送 1.5，下次啟動更會把非預期的 1.5 寫死。
+      // 刻意寫入預設值而非刪鍵，確保兩個視窗的持久化值與記憶體值一致。
       await store.set(
         "maiTranscriptionModelId",
         DEFAULT_MAI_TRANSCRIPTION_MODEL_ID,
@@ -2551,26 +2547,26 @@ export const useSettingsStore = defineStore("settings", () => {
    * **只能由 Dashboard（main-window.ts）呼叫**，理由同 replacement createdAt 遷移：
    * HUD 不執行遷移，才不會有跨視窗 read-modify-write 互相覆蓋。
    *
-   * 必須持久化而非每次推導：判定規則的輸入是 whisperProviderId，若永遠只推導，
-   * 一個原本用 Groq（推導為 v2）的使用者之後切到 MAI，下次啟動就會被重新推導成
-   * 1.5，造成跨啟動來回跳動。
+   * 必須持久化而非每次推導，避免後續還原或清除連線時只剩記憶體值。
    *
-   * 只在「鍵不存在」時寫入。已存在但無法辨識的值不覆寫——那可能是較新版本寫下的
-   * 選擇（使用者降版後再升回來），抹掉它等於丟失使用者設定。
+   * 鍵不存在或仍是已退役的 1.5 時寫入。其他已存在的值不覆寫——那可能是目前合法值
+   * 或較新版本寫下的選擇（使用者降版後再升回來）。
    */
   async function migrateMaiTranscriptionModelDefault() {
     // 與其他寫入者一致的守門：loadSettings() 失敗時 maiTranscriptionModelId
-    // 仍是建構時的預設值（v2），把它持久化會把既有 MAI 使用者誤升級。
+    // 仍是建構時的預設值，不能直接持久化。
     if (!isLoaded) return;
     const store = await load(STORE_NAME);
     const saved = await store.get<string>("maiTranscriptionModelId");
-    if (saved !== null && saved !== undefined) return;
+    if (
+      saved !== null &&
+      saved !== undefined &&
+      saved !== RETIRED_MAI_TRANSCRIPTION_MODEL_ID
+    ) {
+      return;
+    }
 
-    // 用 loadSettings() 已經推導好的記憶體值，**不可**在這裡重新從 store 推導：
-    // loadSettings() 會在 Azure 停用時把 whisperProviderId 正規化成 "groq" 並
-    // 寫回 store（見該函式內的 provider 正規化），此時再讀 store 就看不到使用者
-    // 原本存的 "mai"，會把既有 MAI 使用者誤判成新使用者而升級到 v2。
-    // loadSettings() 的推導用的是正規化「之前」的值，因此才是正確依據。
+    // 用 loadSettings() 已經推導好的記憶體值。
     const resolved = maiTranscriptionModelId.value;
     await store.set("maiTranscriptionModelId", resolved);
     await store.save();
@@ -3346,9 +3342,7 @@ export const useSettingsStore = defineStore("settings", () => {
           await store.get<string>("whisperProviderId"),
         ),
       };
-      // refresh 不是「初次啟動」：鍵不存在時**不可**重跑新舊使用者推導，否則
-      // 每次切換 provider 都會讓模型在 1.5／v2 之間跳動。只採信已持久化的合法值，
-      // 否則維持目前記憶體值（初次推導已在 loadSettings() 完成）。
+      // refresh 不是初次啟動：只採信已持久化的合法值，否則維持目前記憶體值。
       const savedMaiTranscriptionModelId = await store.get<string>(
         "maiTranscriptionModelId",
       );
@@ -3634,9 +3628,7 @@ export const useSettingsStore = defineStore("settings", () => {
       // 標記，也不能採信備份中與無效 family 搭配的來源欄位。
       await store.set("azureChatModelFamilySource", "manual");
     }
-    // 舊備份（本功能推出前匯出）不含 maiTranscriptionModelId。匯入迴圈只寫備份
-    // 「有」的鍵，因此目標機器啟動時寫下的 v2 會被原封不動留著——原本用 1.5 的
-    // 使用者還原備份後會被靜默換模型。改用備份自己的 provider 明確補寫 1.5。
+    // 舊備份缺少 maiTranscriptionModelId 時，明確補寫目前預設值。
     // 判斷用「原始備份」而非清洗後的結果：清洗會丟掉非法值，兩者混在一起就
     // 無法區分「舊備份沒有這個鍵」與「新備份帶了壞掉的值」。
     if (
@@ -3648,7 +3640,7 @@ export const useSettingsStore = defineStore("settings", () => {
     ) {
       await store.set(
         "maiTranscriptionModelId",
-        LEGACY_MAI_TRANSCRIPTION_MODEL_ID,
+        DEFAULT_MAI_TRANSCRIPTION_MODEL_ID,
       );
     }
     if (

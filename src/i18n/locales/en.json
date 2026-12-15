@@ -491,14 +491,14 @@
       "speechApiKeyLabel": "Azure AI Speech API Key",
       "speechSaved": "Azure AI Speech connection saved",
       "maiModelLabel": "Speech transcription model",
-      "maiModelHint": "Version 2 supports more languages and handles noise better; 1.5 is kept for compatibility.",
+      "maiModelHint": "2.5 supports 65 languages, improves both accuracy and speed over 2, and supports more custom vocabulary; 2 is the previous-generation option.",
       "maiModelDescription": {
-        "v2": "Supports 60 languages, with better noise robustness and code-switching",
-        "v15": "Previous generation; behaves exactly as before"
+        "v25": "Supports 65 languages, with higher accuracy, 2× speed, and keyword boosting for up to 10,000 words",
+        "v2": "Supports 60 languages, with better noise robustness and code-switching"
       },
       "preview": "Preview",
       "maiHint": "MAI-Transcribe uses Azure AI Speech Fast Transcription. It is currently a preview service.",
-      "maiRegionHint": "MAI-Transcribe is currently available only in Central India, East US, North Europe, Southeast Asia, and West US.",
+      "maiRegionHint": "MAI-Transcribe is currently available in Central India, Central US, East US, North Europe, Southeast Asia, Sweden Central, West Europe, West US, and West US 2.",
       "maiCandidateLocalesLabel": "Input recognition language",
       "maiCandidateLocalesHint": "Choose Auto for multilingual recognition, or select one language to guide recognition. MAI Fast Transcription accepts at most one locale.",
       "maiTranscribeStyleLabel": "Transcript style",

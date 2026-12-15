@@ -162,6 +162,7 @@ describe("useHistoryStore retry", () => {
         "retranscribe_from_file",
         expect.objectContaining({ filePath: record.audioFilePath }),
       );
+      expect(h.mockGetTopTerms).toHaveBeenCalledWith(50);
       expect(store.transcriptionList[0].status).toBe("success");
       expect(store.transcriptionList[0].rawText).toBe(
         GOOD_TRANSCRIBE_RESULT.rawText,
@@ -169,6 +170,43 @@ describe("useHistoryStore retry", () => {
       expect(store.transcriptionList[0].processedText).toBeNull();
       expect(store.transcriptionList[0].wasEnhanced).toBe(false);
     });
+
+    it.each([
+      { modelId: "mai-transcribe-2.5", maxVocabularyTerms: 10_000 },
+      { modelId: "mai-transcribe-2", maxVocabularyTerms: 200 },
+    ])(
+      "[P1] MAI $modelId 以模型上限查詞並將全部詞彙傳入重新辨識",
+      async ({ modelId, maxVocabularyTerms }) => {
+        const terms = Array.from(
+          { length: maxVocabularyTerms },
+          (_, index) => `history-term-${index}`,
+        );
+        h.settingsStub.getWhisperRequestConfig.mockResolvedValue({
+          apiKey: "whisper-key",
+          provider: "mai",
+          modelId,
+        });
+        h.mockGetTopTerms.mockResolvedValue(terms);
+        h.mockInvoke.mockResolvedValue(GOOD_TRANSCRIBE_RESULT);
+        const store = useHistoryStore();
+        const record = createRecord();
+        store.transcriptionList.push(record);
+
+        const result = await store.retranscribeRecord(record);
+
+        expect(result.ok).toBe(true);
+        expect(h.mockGetTopTerms).toHaveBeenCalledWith(maxVocabularyTerms);
+        expect(terms.length).toBeGreaterThan(50);
+        expect(h.mockInvoke).toHaveBeenCalledWith(
+          "retranscribe_from_file",
+          expect.objectContaining({
+            vocabularyTermList: terms,
+            modelId,
+            provider: "mai",
+          }),
+        );
+      },
+    );
 
     it("[P1] 無錄音檔 → 不呼叫後端並回 noRecordingFile", async () => {
       const store = useHistoryStore();

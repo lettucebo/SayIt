@@ -221,16 +221,19 @@ invoke('transcribe_audio', {
 > Silero VAD v6.3。WAV 驗證、重取樣或推論錯誤一律 fail-open 回原 WAV；純靜音回空轉錄，
 > `sentAudioDurationMs: 0` 且不發任何 HTTP 請求。429／5xx 同一次重試只重送已裁切 WAV。
 
-> **MAI 的 `modelId`**：allowlist 為 `'mai-transcribe-1.5' | 'mai-transcribe-2'`（Rust `MAI_TRANSCRIPTION_MODELS`
-> 與前端 `MAI_TRANSCRIPTION_MODEL_LIST` 必須一致）。allowlist 外的值一律退回 `mai-transcribe-1.5`，
-> 也就是本功能推出前唯一送出過的 wire 行為。正規 ID 一律小寫 kebab（用量統計以 SQL `model LIKE 'mai-%'`
-> 分桶）；送給服務端的大小寫由 Rust `MaiModel::wire_name()` 決定（v2 為 `MAI-Transcribe-2`）。
+> **MAI 的 `modelId`**：allowlist 為 `'mai-transcribe-2.5' | 'mai-transcribe-2'`（Rust `MAI_TRANSCRIPTION_MODELS`
+> 與前端 `MAI_TRANSCRIPTION_MODEL_LIST` 必須一致）。allowlist 外的值一律退回 `mai-transcribe-2.5`。
+> 正規 ID 一律小寫 kebab（用量統計以 SQL `model LIKE 'mai-%'` 分桶）；送給服務端的大小寫由
+> Rust `MaiModel::wire_name()` 決定（`MAI-Transcribe-2.5` / `MAI-Transcribe-2`）。
 >
-> **`transcribeStyle` 的 wire 形狀依模型而異**，前端不需要知道：
-> - `mai-transcribe-1.5` → `enhancedMode.transcribeStyle`，僅 `verbatim` 時送出（服務端預設即可讀）
-> - `mai-transcribe-2` → `enhancedMode.modelOptions.transcribeStyle`，**兩種風格都明確送出**
->   （`clean` / `verbatim`）。v2 的服務端預設是 `verbatim`，與 1.5 相反；不明送會讓使用者選了
+> **`transcribeStyle` 的 wire 行為**：前端不需要知道兩版的 request 形狀：
+> - `mai-transcribe-2.5` 與 `mai-transcribe-2` 都走
+>   `enhancedMode.modelOptions.transcribeStyle`，且 **兩種風格都明確送出**
+>   （`clean` / `verbatim`）。兩版的服務端預設都是 `verbatim`；不明送會讓使用者選了
 >   「可讀性最佳化」卻拿到含填充詞的逐字稿。
+>
+> **MAI 的 `phraseList` 上限**：`vocabularyTermList` 轉成 wire 的 `phraseList` 時，v2 最多
+> 200 terms，v2.5 最多 10,000 words。
 
 #### `retranscribe_from_file`
 ```ts

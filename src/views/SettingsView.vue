@@ -79,6 +79,7 @@ import {
   MAI_TRANSCRIPTION_MODEL_LIST,
   GEMINI_TRANSCRIPTION_MODEL_LIST,
   findGeminiTranscriptionModelConfig,
+  findMaiTranscriptionModelConfig,
 } from "../lib/modelRegistry";
 import { LLM_PROVIDER_LIST, findProviderConfig } from "../lib/llmProvider";
 import type {
@@ -1701,6 +1702,12 @@ async function handleMaiTranscriptionModelChange(
   }
 }
 
+const selectedMaiModelDescriptionKey = computed(
+  () =>
+    findMaiTranscriptionModelConfig(settingsStore.maiTranscriptionModelId)
+      ?.descriptionKey ?? "settings.azure.maiModelDescription.v25",
+);
+
 async function handleMaiTranscribeStyleChange(style: MaiTranscribeStyle) {
   try {
     await settingsStore.saveMaiTranscribeStyle(style);
@@ -3113,7 +3120,7 @@ onBeforeUnmount(() => {
                     </SelectContent>
                   </Select>
                   <p class="text-xs text-muted-foreground">
-                    {{ $t(`settings.azure.maiModelDescription.${settingsStore.maiTranscriptionModelId === "mai-transcribe-2" ? "v2" : "v15"}`) }}
+                    {{ $t(selectedMaiModelDescriptionKey) }}
                   </p>
                 </div>
 

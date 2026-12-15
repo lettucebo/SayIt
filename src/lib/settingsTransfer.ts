@@ -17,12 +17,14 @@ import {
   TRANSCRIPTION_LANGUAGE_OPTIONS,
 } from "../i18n/languageConfig";
 import {
+  DEFAULT_MAI_TRANSCRIPTION_MODEL_ID,
   getEffectiveMaiTranscribeStyle,
   isAzureChatModelFamilyId,
   isAzureChatModelFamilySource,
   isMaiTranscriptionModelId,
   isTranscriptionProviderId,
   QUOTA_PERIOD_VALUES,
+  RETIRED_MAI_TRANSCRIPTION_MODEL_ID,
 } from "./modelRegistry";
 import { LLM_PROVIDER_LIST } from "./llmProvider";
 
@@ -476,8 +478,14 @@ export function sanitizeSettingsPayload(
     ) {
       continue;
     }
-    if (key === "maiTranscriptionModelId" && !isMaiTranscriptionModelId(value)) {
-      continue;
+    if (key === "maiTranscriptionModelId") {
+      if (value === RETIRED_MAI_TRANSCRIPTION_MODEL_ID) {
+        result[key] = DEFAULT_MAI_TRANSCRIPTION_MODEL_ID;
+        continue;
+      }
+      if (!isMaiTranscriptionModelId(value)) {
+        continue;
+      }
     }
     result[key] = value;
   }

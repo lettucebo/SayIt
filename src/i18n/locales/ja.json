@@ -491,14 +491,14 @@
       "speechApiKeyLabel": "Azure AI Speech API キー",
       "speechSaved": "Azure AI Speech 接続を保存しました",
       "maiModelLabel": "音声文字起こしモデル",
-      "maiModelHint": "2 は対応言語が多くノイズにも強く、1.5 は既存互換用の選択肢です。",
+      "maiModelHint": "2.5 は 65 言語に対応し、2 より精度と速度が向上し、カスタム語彙の登録数も増えます。2 は前世代の選択肢です。",
       "maiModelDescription": {
-        "v2": "60 言語に対応し、ノイズ耐性とコードスイッチングが向上",
-        "v15": "前世代モデル。従来と同じ動作です"
+        "v25": "65 言語に対応し、精度が向上、速度は 2 倍、最大 10,000 語のキーワード強化に対応",
+        "v2": "60 言語に対応し、ノイズ耐性とコードスイッチングが向上"
       },
       "preview": "プレビュー",
       "maiHint": "MAI-Transcribe は Azure AI Speech Fast Transcription を使用するプレビュー サービスです。",
-      "maiRegionHint": "MAI-Transcribe は現在 Central India、East US、North Europe、Southeast Asia、West US でのみ利用できます。",
+      "maiRegionHint": "MAI-Transcribe は現在 Central India、Central US、East US、North Europe、Southeast Asia、Sweden Central、West Europe、West US、West US 2 で利用できます。",
       "maiCandidateLocalesLabel": "入力認識言語",
       "maiCandidateLocalesHint": "「自動検出」を選ぶと多言語を認識します。1 言語を選ぶと認識のヒントになります。MAI Fast Transcription は locale を 1 つまで受け付けます。",
       "maiTranscribeStyleLabel": "文字起こしスタイル",

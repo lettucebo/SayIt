@@ -45,6 +45,46 @@ describe("apiPricing.ts", () => {
       const cost10s = calculateWhisperCostCeiling(10_000);
       expect(cost1s).toBe(cost10s);
     });
+
+    it.each(["mai-transcribe-2.5", "mai-transcribe-2"])(
+      "[P0] %s 非正值音訊不計費",
+      (modelId) => {
+        expect(calculateWhisperCostCeiling(0, modelId)).toBe(0);
+        expect(calculateWhisperCostCeiling(-1, modelId)).toBe(0);
+      },
+    );
+
+    it.each(["mai-transcribe-2.5", "mai-transcribe-2"])(
+      "[P0] %s 以 1 秒為 Azure Speech 計費增量向上取整",
+      (modelId) => {
+        const oneSecondRate = 0.1 / 3600;
+        expect(calculateWhisperCostCeiling(1, modelId)).toBeCloseTo(
+          oneSecondRate,
+          10,
+        );
+        expect(calculateWhisperCostCeiling(1_000, modelId)).toBeCloseTo(
+          oneSecondRate,
+          10,
+        );
+        expect(calculateWhisperCostCeiling(1_200, modelId)).toBeCloseTo(
+          oneSecondRate * 2,
+          10,
+        );
+        expect(calculateWhisperCostCeiling(3_600_000, modelId)).toBeCloseTo(
+          0.1,
+          10,
+        );
+      },
+    );
+
+    it("[P0] 已退役 MAI 與 Gemini 轉錄模型不追蹤成本", () => {
+      expect(
+        calculateWhisperCostCeiling(60_000, "mai-transcribe-1.5"),
+      ).toBe(0);
+      expect(
+        calculateWhisperCostCeiling(60_000, "gemini-3.5-flash-lite"),
+      ).toBe(0);
+    });
   });
 
   // ==========================================================================

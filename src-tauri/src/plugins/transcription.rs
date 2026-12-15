@@ -46,26 +46,25 @@ const MAX_GEMINI_REQUEST_BODY_SIZE: usize = 20_000_000;
 /// MAI-Transcribe 可選模型的正規 ID（前端 `MAI_TRANSCRIPTION_MODEL_LIST` 須一致）。
 /// 一律小寫 kebab：SQLite 用量分桶以 `model LIKE 'mai-%'` 判斷 provider，
 /// 送出用的服務端大小寫另由 `MaiModel::wire_name()` 決定。
-const MAI_TRANSCRIPTION_MODELS: [&str; 2] = ["mai-transcribe-1.5", "mai-transcribe-2"];
+const MAI_TRANSCRIPTION_MODELS: [&str; 2] = ["mai-transcribe-2.5", "mai-transcribe-2"];
 const MAI_TRANSCRIPTION_API_VERSION: &str = "2025-10-15";
 const MAI_MAX_CANDIDATE_LOCALES: usize = 1;
 const MAI_CANDIDATE_LOCALES: [&str; 5] = ["zh-TW", "zh-CN", "en-US", "ja-JP", "ko-KR"];
-const MAI_MAX_PHRASE_LIST_TERMS: usize = 500;
+const MAI_V2_MAX_PHRASE_LIST_TERMS: usize = 200;
+const MAI_V2_5_MAX_PHRASE_LIST_WORDS: usize = 10_000;
 
-/// 已解析的 MAI-Transcribe 模型。兩代的 request definition 形狀不同，
-/// 因此必須是列舉而非字串——漏掉分支會在編譯期被抓出來。
+/// 已解析的 MAI-Transcribe 模型；模型特定限制必須在編譯期分支處理。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaiModel {
-    V1_5,
     V2,
+    V2_5,
 }
 
 impl MaiModel {
     /// 送給服務端的 `enhancedMode.model` 值。
-    /// V1_5 維持既有小寫字串（已知可用，不動）；V2 採官方文件記載的大小寫。
     fn wire_name(self) -> &'static str {
         match self {
-            Self::V1_5 => "mai-transcribe-1.5",
+            Self::V2_5 => "MAI-Transcribe-2.5",
             Self::V2 => "MAI-Transcribe-2",
         }
     }
@@ -73,7 +72,7 @@ impl MaiModel {
     /// 錯誤訊息用的顯示名稱。
     fn display_name(self) -> &'static str {
         match self {
-            Self::V1_5 => "MAI-Transcribe-1.5",
+            Self::V2_5 => "MAI-Transcribe-2.5",
             Self::V2 => "MAI-Transcribe-2",
         }
     }
@@ -717,16 +716,30 @@ fn build_mai_definition(
         );
     }
 
-    let phrases: Vec<String> = vocabulary_terms
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|term| {
-            let term = term.trim();
-            (term.chars().count() <= MAX_WHISPER_TERM_CHARS && !term.is_empty())
-                .then(|| term.to_string())
-        })
-        .take(MAI_MAX_PHRASE_LIST_TERMS)
-        .collect();
+    let mut phrases = Vec::new();
+    let mut total_words = 0;
+    for term in vocabulary_terms.unwrap_or_default() {
+        let term = term.trim();
+        if term.is_empty() || term.chars().count() > MAX_WHISPER_TERM_CHARS {
+            continue;
+        }
+
+        match model {
+            MaiModel::V2 => {
+                if phrases.len() >= MAI_V2_MAX_PHRASE_LIST_TERMS {
+                    break;
+                }
+            }
+            MaiModel::V2_5 => {
+                let word_count = term.split_whitespace().count().max(1);
+                if total_words + word_count > MAI_V2_5_MAX_PHRASE_LIST_WORDS {
+                    break;
+                }
+                total_words += word_count;
+            }
+        }
+        phrases.push(term.to_string());
+    }
     if !phrases.is_empty() {
         definition.insert(
             "phraseList".to_string(),
@@ -740,31 +753,15 @@ fn build_mai_definition(
         "model".to_string(),
         serde_json::Value::String(model.wire_name().to_string()),
     );
-    match model {
-        // 1.5：服務端預設即為可讀性最佳化，只有 verbatim 需要明寫（維持既有行為，勿改動）。
-        MaiModel::V1_5 => {
-            if use_verbatim_style {
-                enhanced_mode.insert(
-                    "transcribeStyle".to_string(),
-                    serde_json::Value::String("verbatim".to_string()),
-                );
-            }
-        }
-        // v2：欄位移到 `modelOptions`，且服務端預設是 `verbatim`——與 1.5 相反。
-        // 因此兩種風格都必須明寫，否則使用者選「可讀性最佳化」會拿到含填充詞的逐字稿，
-        // 汙染後續 LLM 書面語整理的輸入。
-        MaiModel::V2 => {
-            let style = if use_verbatim_style {
-                "verbatim"
-            } else {
-                "clean"
-            };
-            enhanced_mode.insert(
-                "modelOptions".to_string(),
-                serde_json::json!({ "transcribeStyle": style }),
-            );
-        }
-    }
+    let style = if use_verbatim_style {
+        "verbatim"
+    } else {
+        "clean"
+    };
+    enhanced_mode.insert(
+        "modelOptions".to_string(),
+        serde_json::json!({ "transcribeStyle": style }),
+    );
     definition.insert(
         "enhancedMode".to_string(),
         serde_json::Value::Object(enhanced_mode),
@@ -837,7 +834,7 @@ fn format_mai_error(model: MaiModel, status: u16, body: &str) -> String {
         }
         "InvalidRequest" if message.contains("Enhanced mode with model is currently not supported") => {
             format!(
-                "This Azure AI Speech resource region does not currently support {model_name}. Use a Speech resource in a supported MAI region: Central India, East US, North Europe, Southeast Asia, or West US."
+                "This Azure AI Speech resource region does not currently support {model_name}. Use a Speech resource in a supported MAI region: Central India, Central US, East US, North Europe, Southeast Asia, Sweden Central, West Europe, West US, or West US 2."
             )
         }
         "InvalidRequest" if message.contains("requires at most one locale") => {
@@ -1037,13 +1034,11 @@ fn resolve_gemini_model(model: &str) -> &'static str {
 
 /// 由前端傳入的 model 解析出 MAI 模型。
 ///
-/// allowlist 外（未設定、舊版前端、壞掉的匯入、誤傳 Whisper 模型 ID）一律退回 1.5：
-/// 那是本專案長期以來唯一送出的 wire 行為，退回它不會意外改變轉錄風格語意。
-/// 產品層級「新使用者預設 v2」的決定屬於前端設定，不在此處。
+/// allowlist 外（未設定、舊版前端、壞掉的匯入、誤傳 Whisper 模型 ID）一律退回 2.5。
 fn resolve_mai_model(model: &str) -> MaiModel {
     match MAI_TRANSCRIPTION_MODELS.iter().find(|m| **m == model) {
         Some(&"mai-transcribe-2") => MaiModel::V2,
-        _ => MaiModel::V1_5,
+        _ => MaiModel::V2_5,
     }
 }
 
@@ -2736,23 +2731,24 @@ mod tests {
     }
 
     #[test]
-    fn test_mai_definition_omits_default_fields() {
-        let definition = build_mai_definition(MaiModel::V1_5, &[], None, false);
+    fn test_mai_v2_5_default_style_sends_clean_explicitly() {
+        let definition = build_mai_definition(MaiModel::V2_5, &[], None, false);
         assert_eq!(
             definition,
             serde_json::json!({
                 "enhancedMode": {
                     "enabled": true,
-                    "model": "mai-transcribe-1.5",
+                    "model": "MAI-Transcribe-2.5",
+                    "modelOptions": { "transcribeStyle": "clean" },
                 }
             })
         );
     }
 
     #[test]
-    fn test_mai_definition_includes_candidates_phrase_list_and_verbatim() {
+    fn test_mai_v2_5_verbatim_includes_candidates_and_phrase_list() {
         let definition = build_mai_definition(
-            MaiModel::V1_5,
+            MaiModel::V2_5,
             &["zh-TW".to_string()],
             Some(&["SayIt".to_string(), "Contoso".to_string()]),
             true,
@@ -2763,13 +2759,16 @@ mod tests {
             serde_json::json!(["SayIt", "Contoso"])
         );
         assert_eq!(
-            definition["enhancedMode"]["transcribeStyle"],
-            serde_json::json!("verbatim")
+            definition["enhancedMode"]["model"],
+            serde_json::json!("MAI-Transcribe-2.5")
         );
+        assert_eq!(
+            definition["enhancedMode"]["modelOptions"]["transcribeStyle"],
+            serde_json::json!("verbatim"),
+        );
+        assert!(definition["enhancedMode"].get("transcribeStyle").is_none());
     }
 
-    /// 回歸鎖：v2 的服務端預設是 verbatim（與 1.5 相反），因此「可讀性最佳化」
-    /// 必須明確送出 `clean`。漏送會讓使用者拿到含填充詞的逐字稿。
     #[test]
     fn test_mai_v2_default_style_sends_clean_explicitly() {
         let definition = build_mai_definition(MaiModel::V2, &[], None, false);
@@ -2797,7 +2796,7 @@ mod tests {
             definition["enhancedMode"]["modelOptions"]["transcribeStyle"],
             serde_json::json!("verbatim")
         );
-        // v2 不接受 1.5 的扁平欄位位置——送錯地方等同沒送。
+        // 現行模型必須使用 nested `modelOptions`，送錯位置等同沒送。
         assert!(definition["enhancedMode"].get("transcribeStyle").is_none());
         assert_eq!(definition["locales"], serde_json::json!(["ja-JP"]));
         assert_eq!(
@@ -2806,35 +2805,63 @@ mod tests {
         );
     }
 
-    /// 1.5 不得意外沾到 v2 的 `modelOptions` 形狀（既有可用路徑零回歸）。
     #[test]
-    fn test_mai_v1_5_never_emits_model_options() {
-        for verbatim in [false, true] {
-            let definition = build_mai_definition(MaiModel::V1_5, &[], None, verbatim);
-            assert!(definition["enhancedMode"].get("modelOptions").is_none());
-            assert_eq!(
-                definition["enhancedMode"]["model"],
-                serde_json::json!("mai-transcribe-1.5")
-            );
-        }
+    fn test_mai_v2_phrase_list_caps_terms_at_200() {
+        let terms: Vec<String> = (0..250).map(|index| format!("term-{index}")).collect();
+        let definition = build_mai_definition(MaiModel::V2, &[], Some(&terms), false);
+        let phrases = definition["phraseList"]["phrases"]
+            .as_array()
+            .expect("phrase list");
+
+        assert_eq!(phrases.len(), MAI_V2_MAX_PHRASE_LIST_TERMS);
+        assert_eq!(phrases.first(), Some(&serde_json::json!("term-0")));
+        assert_eq!(phrases.last(), Some(&serde_json::json!("term-199")));
     }
 
     #[test]
-    fn test_resolve_mai_model_falls_back_to_v1_5() {
+    fn test_mai_v2_5_phrase_list_keeps_more_than_200_terms() {
+        let terms: Vec<String> = (0..250).map(|index| format!("term-{index}")).collect();
+        let definition = build_mai_definition(MaiModel::V2_5, &[], Some(&terms), false);
+        let phrases = definition["phraseList"]["phrases"]
+            .as_array()
+            .expect("phrase list");
+
+        assert_eq!(phrases.len(), 250);
+        assert_eq!(phrases.last(), Some(&serde_json::json!("term-249")));
+    }
+
+    #[test]
+    fn test_mai_v2_5_phrase_list_stops_at_10000_word_limit() {
+        let forty_words = std::iter::repeat_n("x", 40).collect::<Vec<_>>().join(" ");
+        let mut terms = vec![forty_words.clone(); 250];
+        terms.push("overflow phrase".to_string());
+        terms.push("must not be reached".to_string());
+
+        let definition = build_mai_definition(MaiModel::V2_5, &[], Some(&terms), false);
+        let phrases = definition["phraseList"]["phrases"]
+            .as_array()
+            .expect("phrase list");
+
+        assert_eq!(phrases.len(), 250);
+        assert_eq!(phrases.last(), Some(&serde_json::json!(forty_words)));
+    }
+
+    #[test]
+    fn test_resolve_mai_model_defaults_to_v2_5() {
+        assert_eq!(resolve_mai_model("mai-transcribe-2.5"), MaiModel::V2_5);
         assert_eq!(resolve_mai_model("mai-transcribe-2"), MaiModel::V2);
-        assert_eq!(resolve_mai_model("mai-transcribe-1.5"), MaiModel::V1_5);
-        // 未知值、空字串、誤傳的 Whisper / 大小寫變體一律退回既有 wire 行為
-        for unknown in [
+        for fallback in [
+            "mai-transcribe-1.5",
             "",
-            "mai-transcribe-1",
             "mai-transcribe-3",
+            "MAI-Transcribe-2.5",
             "MAI-Transcribe-2",
             "whisper-large-v3",
         ] {
             assert_eq!(
-                resolve_mai_model(unknown),
-                MaiModel::V1_5,
-                "unexpected model for {unknown}"
+                resolve_mai_model(fallback),
+                MaiModel::V2_5,
+                "unexpected model for {fallback}"
             );
         }
     }
@@ -2856,7 +2883,7 @@ mod tests {
             _ => panic!("expected MAI target"),
         }
         match resolve_transcription_target(&provider, "bogus-model") {
-            TranscriptionTarget::Mai { model, .. } => assert_eq!(model, MaiModel::V1_5),
+            TranscriptionTarget::Mai { model, .. } => assert_eq!(model, MaiModel::V2_5),
             _ => panic!("expected MAI target"),
         }
     }
@@ -2877,7 +2904,7 @@ mod tests {
     #[test]
     fn test_mai_error_prefers_inner_error_code() {
         let error = format_mai_error(
-            MaiModel::V1_5,
+            MaiModel::V2_5,
             400,
             r#"{"code":"InvalidRequest","message":"outer","innerError":{"code":"InvalidLocale","message":"inner"}}"#,
         );
@@ -2888,7 +2915,7 @@ mod tests {
     #[test]
     fn test_mai_forbidden_error_requires_speech_user_role() {
         let error = format_mai_error(
-            MaiModel::V1_5,
+            MaiModel::V2_5,
             403,
             r#"{"code":"Forbidden","message":"access denied"}"#,
         );
@@ -2898,7 +2925,7 @@ mod tests {
     #[test]
     fn test_mai_region_unsupported_error_is_actionable() {
         for (model, expected_name) in [
-            (MaiModel::V1_5, "MAI-Transcribe-1.5"),
+            (MaiModel::V2_5, "MAI-Transcribe-2.5"),
             (MaiModel::V2, "MAI-Transcribe-2"),
         ] {
             let error = format_mai_error(
@@ -2912,10 +2939,14 @@ mod tests {
             );
             for region in [
                 "Central India",
+                "Central US",
                 "East US",
                 "North Europe",
                 "Southeast Asia",
+                "Sweden Central",
+                "West Europe",
                 "West US",
+                "West US 2",
             ] {
                 assert!(error.contains(region), "missing supported region: {region}");
             }
