@@ -829,9 +829,9 @@
     },
     "upgradeNotice": {
       "title": "SayIt Update Summary",
-      "item1": "SayIt now offers a native Windows on ARM (ARM64) build with a matching ARM64 update package, so it can run without relying on x64 emulation.",
-      "item2": "The sidebar version label now shows the running binary architecture, such as ARM64 or x64, so you can confirm which build is installed.",
-      "item3": "Release checks now verify update assets for all four platforms, while architecture-independent frontend files and error-tracking sourcemaps keep updates and diagnostics consistent.",
+      "item1": "Microsoft Foundry transcription now includes MAI-Transcribe 2.5 as the default model, supporting 65 languages, up to 10,000 keyword-enhancement words, and better accuracy and speed. Existing 1.5 configurations migrate to 2.5 on upgrade, while explicit MAI-Transcribe 2 selections remain unchanged.",
+      "item2": "All transcription providers now run local Silero VAD before the first upload to trim silence and skip uploading audio classified as silence, saving quota and wait time. Original audio stays intact in history, and manual retries or history re-transcription still send the full recording.",
+      "item3": "Settings → General & recording now includes a Permission & readiness panel to check required system permissions (Microphone on Windows; plus Accessibility and Input Monitoring on macOS) and service setup, with shortcuts to system settings. On macOS, once Accessibility is granted, SayIt automatically tries to restore hotkey and keyboard monitors in the background.",
       "dismiss": "Got it"
     }
   },
