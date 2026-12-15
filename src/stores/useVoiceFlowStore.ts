@@ -47,6 +47,7 @@ import {
   calculateChatCostCeiling,
 } from "../lib/apiPricing";
 import {
+  findMaiTranscriptionModelConfig,
   findAzureChatModelFamilyConfig,
   GEMINI_TRANSCRIPTION_MODEL,
   getEffectiveAzureChatModelFamilyId,
@@ -1167,8 +1168,8 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
       completionTimeMs: null,
       totalTimeMs: null,
       audioDurationMs: roundedAudioMs,
-      // calculateWhisperCostCeiling 對非 Whisper 系模型一律回 0（單一真相來源，
-      // 與歷史重新辨識路徑一致）——Gemini 走 token 計價，套每小時費率會顯示錯誤金額。
+      // MAI 依 Azure Speech 每小時費率與 1 秒增量計價；Gemini 回 0（單一真相來源，
+      // 與歷史重新辨識路徑一致），避免把 token 計價錯套成每小時費率。
       estimatedCostCeiling: calculateWhisperCostCeiling(
         roundedAudioMs,
         transcriptionModel,
@@ -1624,9 +1625,14 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
       }
 
       const vocabularyStore = useVocabularyStore();
-      // top-50 依 weight 排序的詞彙表也會重用於稍後的 AI 整理階段，避免重複查詢
-      // 同一份資料（perf 稽核 F5）；轉錄與整理之間不會有詞彙異動，重用安全。
-      const whisperTermList = await vocabularyStore.getTopTermListByWeight(50);
+      const transcriptionTermLimit =
+        whisperCfg.provider === "mai"
+          ? (findMaiTranscriptionModelConfig(whisperCfg.modelId)
+              ?.maxVocabularyTerms ?? 50)
+          : 50;
+      // 轉錄詞彙依模型上限查詢並重用；LLM 整理仍另外截斷為 50。
+      const whisperTermList =
+        await vocabularyStore.getTopTermListByWeight(transcriptionTermLimit);
       if (!isCurrentFlow()) return;
       const hasVocabulary = whisperTermList.length > 0;
 
@@ -1817,7 +1823,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             throw new Error(t("errors.apiKeyMissing"));
           }
 
-          const enhancementTermList = whisperTermList;
+          const enhancementTermList = whisperTermList.slice(0, 50);
           const contextOptions = await readEnhancementContext(
             settingsStore.contextInjectionEnabled,
           );
@@ -2196,8 +2202,14 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
       }
 
       const vocabularyStore = useVocabularyStore();
-      // 同上（perf 稽核 F5）：top-50 詞彙表重用於稍後的 AI 整理階段。
-      const whisperTermList = await vocabularyStore.getTopTermListByWeight(50);
+      const transcriptionTermLimit =
+        whisperCfg.provider === "mai"
+          ? (findMaiTranscriptionModelConfig(whisperCfg.modelId)
+              ?.maxVocabularyTerms ?? 50)
+          : 50;
+      // 轉錄詞彙依模型上限查詢並重用；LLM 整理仍另外截斷為 50。
+      const whisperTermList =
+        await vocabularyStore.getTopTermListByWeight(transcriptionTermLimit);
       if (!isCurrentFlow()) return;
       const hasVocabulary = whisperTermList.length > 0;
 
@@ -2303,7 +2315,7 @@ export const useVoiceFlowStore = defineStore("voice-flow", () => {
             throw new Error(t("errors.apiKeyMissing"));
           }
 
-          const enhancementTermList = whisperTermList;
+          const enhancementTermList = whisperTermList.slice(0, 50);
           const contextOptions = await readEnhancementContext(
             settingsStore.contextInjectionEnabled,
           );

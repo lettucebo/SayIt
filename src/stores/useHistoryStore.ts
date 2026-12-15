@@ -30,6 +30,7 @@ import {
   type EnhanceWithGuardResult,
 } from "../lib/enhancer";
 import { getProviderTimeout } from "../lib/llmProvider";
+import { findMaiTranscriptionModelConfig } from "../lib/modelRegistry";
 import { logErrorLine } from "../lib/logger";
 import { detectHallucination } from "../lib/hallucinationDetector";
 import { observeSemanticDrift } from "../lib/semanticDriftObserver";
@@ -739,7 +740,13 @@ export const useHistoryStore = defineStore("history", () => {
       return { ok: false, errorKey: "errors.apiKeyMissing" };
     }
 
-    const whisperTermList = await vocabularyStore.getTopTermListByWeight(50);
+    const transcriptionTermLimit =
+      whisperCfg.provider === "mai"
+        ? (findMaiTranscriptionModelConfig(whisperCfg.modelId)
+            ?.maxVocabularyTerms ?? 50)
+        : 50;
+    const whisperTermList =
+      await vocabularyStore.getTopTermListByWeight(transcriptionTermLimit);
     const model = whisperCfg.modelId;
 
     let result: TranscriptionResult;

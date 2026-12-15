@@ -1,4 +1,5 @@
 import {
+  findMaiTranscriptionModelConfig,
   findWhisperModelConfig,
   findLlmModelConfig,
   DEFAULT_WHISPER_MODEL_ID,
@@ -8,18 +9,25 @@ import {
 const WHISPER_MIN_BILLING_MS = 10_000;
 
 /**
- * 計算 Whisper API 費用上限。
+ * 計算轉錄 API 費用上限。
  * Groq 最低計費 10 秒/次，不足 10 秒一律按 10 秒算。
- * 從 modelRegistry 查表取得對應模型的每小時費率。
+ * MAI-Transcribe 以 Azure Speech 的 1 秒增量向上計費。
+ * 兩者皆從 modelRegistry 查表取得對應模型的每小時費率。
  *
- * 非 Whisper 系模型（如 Gemini 與 Preview 中的 MAI-Transcribe）不套用 Groq
- * 每小時計費。一律回 0 表示「未追蹤」——捏造費率會在 Dashboard 顯示錯誤金額。
+ * 其他非 Whisper 模型（如 Gemini）回 0 表示「未追蹤」——捏造費率會在
+ * Dashboard 顯示錯誤金額。
  * 此判斷刻意放在這裡（而非各呼叫點），確保即時轉錄與歷史重新辨識兩條路徑一致。
  */
 export function calculateWhisperCostCeiling(
   audioDurationMs: number,
   modelId: string = DEFAULT_WHISPER_MODEL_ID,
 ): number {
+  const maiConfig = findMaiTranscriptionModelConfig(modelId);
+  if (maiConfig) {
+    if (!Number.isFinite(audioDurationMs) || audioDurationMs <= 0) return 0;
+    return (Math.ceil(audioDurationMs / 1000) / 3600) * maiConfig.costPerHour;
+  }
+
   const config = findWhisperModelConfig(modelId);
   // 查無設定且不是 whisper 系 → 非 Whisper provider，成本未追蹤
   if (!config && !modelId.startsWith("whisper")) return 0;

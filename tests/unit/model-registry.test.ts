@@ -15,7 +15,8 @@ import {
   getEffectiveMaiTranscribeStyle,
   MAI_TRANSCRIPTION_MODEL_LIST,
   DEFAULT_MAI_TRANSCRIPTION_MODEL_ID,
-  LEGACY_MAI_TRANSCRIPTION_MODEL_ID,
+  RETIRED_MAI_TRANSCRIPTION_MODEL_ID,
+  findMaiTranscriptionModelConfig,
   isMaiTranscriptionModelId,
   resolveInitialMaiTranscriptionModelId,
   TRANSCRIPTION_PROVIDER_ID_VALUES,
@@ -483,23 +484,45 @@ describe("modelRegistry — 模型遷移", () => {
       }
     });
 
-    it("[P0] 預設與 legacy 常數都在清單內，且恰有一個 isDefault", () => {
+    it("[P0] 只提供 2.5 與 2，並帶正確費率、詞彙上限與預設旗標", () => {
+      expect(MAI_TRANSCRIPTION_MODEL_LIST).toEqual([
+        {
+          id: "mai-transcribe-2.5",
+          displayName: "MAI-Transcribe 2.5",
+          descriptionKey: "settings.azure.maiModelDescription.v25",
+          costPerHour: 0.1,
+          maxVocabularyTerms: 10_000,
+          isDefault: true,
+        },
+        {
+          id: "mai-transcribe-2",
+          displayName: "MAI-Transcribe 2",
+          descriptionKey: "settings.azure.maiModelDescription.v2",
+          costPerHour: 0.1,
+          maxVocabularyTerms: 200,
+          isDefault: false,
+        },
+      ]);
+
       const ids = MAI_TRANSCRIPTION_MODEL_LIST.map((m) => m.id);
+      expect(DEFAULT_MAI_TRANSCRIPTION_MODEL_ID).toBe("mai-transcribe-2.5");
+      expect(RETIRED_MAI_TRANSCRIPTION_MODEL_ID).toBe("mai-transcribe-1.5");
       expect(ids).toContain(DEFAULT_MAI_TRANSCRIPTION_MODEL_ID);
-      expect(ids).toContain(LEGACY_MAI_TRANSCRIPTION_MODEL_ID);
       expect(DEFAULT_MAI_TRANSCRIPTION_MODEL_ID).not.toBe(
-        LEGACY_MAI_TRANSCRIPTION_MODEL_ID,
+        RETIRED_MAI_TRANSCRIPTION_MODEL_ID,
       );
+      expect(ids).not.toContain(RETIRED_MAI_TRANSCRIPTION_MODEL_ID);
       expect(
         MAI_TRANSCRIPTION_MODEL_LIST.filter((m) => m.isDefault),
       ).toHaveLength(1);
     });
 
     it("[P0] isMaiTranscriptionModelId 只接受正規 ID", () => {
-      expect(isMaiTranscriptionModelId("mai-transcribe-1.5")).toBe(true);
+      expect(isMaiTranscriptionModelId("mai-transcribe-2.5")).toBe(true);
       expect(isMaiTranscriptionModelId("mai-transcribe-2")).toBe(true);
       // 大小寫變體是 wire 名稱，不是正規 ID
       for (const invalid of [
+        RETIRED_MAI_TRANSCRIPTION_MODEL_ID,
         "MAI-Transcribe-2",
         "mai-transcribe-1",
         "mai-transcribe-3",
@@ -513,49 +536,51 @@ describe("modelRegistry — 模型遷移", () => {
       }
     });
 
-    it("[P0] 已存合法值一律原樣沿用，不看 provider", () => {
-      for (const provider of ["mai", "groq", "gemini", "azure", null]) {
-        expect(
-          resolveInitialMaiTranscriptionModelId("mai-transcribe-2", provider),
-        ).toBe("mai-transcribe-2");
-        expect(
-          resolveInitialMaiTranscriptionModelId("mai-transcribe-1.5", provider),
-        ).toBe("mai-transcribe-1.5");
-      }
-    });
-
-    it("[P0] 無值時：既有 MAI 使用者 → 1.5，其餘 → v2", () => {
-      expect(resolveInitialMaiTranscriptionModelId(undefined, "mai")).toBe(
-        LEGACY_MAI_TRANSCRIPTION_MODEL_ID,
+    it("[P0] findMaiTranscriptionModelConfig 只回傳現役模型", () => {
+      expect(findMaiTranscriptionModelConfig("mai-transcribe-2.5")).toEqual(
+        MAI_TRANSCRIPTION_MODEL_LIST[0],
       );
-      for (const provider of ["groq", "gemini", "azure", null, undefined]) {
-        expect(resolveInitialMaiTranscriptionModelId(undefined, provider)).toBe(
-          DEFAULT_MAI_TRANSCRIPTION_MODEL_ID,
-        );
-      }
+      expect(findMaiTranscriptionModelConfig("mai-transcribe-2")).toEqual(
+        MAI_TRANSCRIPTION_MODEL_LIST[1],
+      );
+      expect(
+        findMaiTranscriptionModelConfig(RETIRED_MAI_TRANSCRIPTION_MODEL_ID),
+      ).toBeUndefined();
+      expect(
+        findMaiTranscriptionModelConfig("mai-transcribe-99"),
+      ).toBeUndefined();
     });
 
-    it("[P0] 無法辨識的已存值視同無值：走 provider 推導", () => {
-      // 刻意與「鍵不存在」同規則：真正要緊的是 provider 已是 mai 的情況，
-      // 此時退回 1.5 才不會改變既有使用者的 wire 行為。
+    it("[P0] 2.5 為預設、2 保留、1.5 與未知值退回 2.5", () => {
+      expect(resolveInitialMaiTranscriptionModelId("mai-transcribe-2.5")).toBe(
+        "mai-transcribe-2.5",
+      );
+      expect(resolveInitialMaiTranscriptionModelId("mai-transcribe-2")).toBe(
+        "mai-transcribe-2",
+      );
       expect(
-        resolveInitialMaiTranscriptionModelId("mai-transcribe-99", "mai"),
-      ).toBe(LEGACY_MAI_TRANSCRIPTION_MODEL_ID);
-      expect(
-        resolveInitialMaiTranscriptionModelId("mai-transcribe-99", "groq"),
+        resolveInitialMaiTranscriptionModelId(
+          RETIRED_MAI_TRANSCRIPTION_MODEL_ID,
+        ),
       ).toBe(DEFAULT_MAI_TRANSCRIPTION_MODEL_ID);
+      expect(
+        resolveInitialMaiTranscriptionModelId("mai-transcribe-99"),
+      ).toBe(DEFAULT_MAI_TRANSCRIPTION_MODEL_ID);
+      expect(resolveInitialMaiTranscriptionModelId(undefined)).toBe(
+        DEFAULT_MAI_TRANSCRIPTION_MODEL_ID,
+      );
     });
 
     it("[P0] 為純函式：同輸入同輸出，兩個視窗不會算出不同結果", () => {
-      const inputs: [unknown, string | null][] = [
-        [undefined, "mai"],
-        [undefined, "groq"],
-        ["mai-transcribe-2", "mai"],
-        ["bogus", "mai"],
+      const inputs: unknown[] = [
+        undefined,
+        "mai-transcribe-2.5",
+        "mai-transcribe-2",
+        "bogus",
       ];
-      for (const [saved, provider] of inputs) {
-        expect(resolveInitialMaiTranscriptionModelId(saved, provider)).toBe(
-          resolveInitialMaiTranscriptionModelId(saved, provider),
+      for (const saved of inputs) {
+        expect(resolveInitialMaiTranscriptionModelId(saved)).toBe(
+          resolveInitialMaiTranscriptionModelId(saved),
         );
       }
     });

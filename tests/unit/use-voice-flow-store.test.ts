@@ -110,6 +110,7 @@ const {
       enhancementThresholdCharCount: 10,
       selectedLlmModelId: "qwen/qwen3.6-27b",
       selectedWhisperModelId: "whisper-large-v3",
+      whisperProviderId: "groq" as string,
       isMuteOnRecordingEnabled: false,
       isSoundEffectsEnabled: true,
       isSmartDictionaryEnabled: false,
@@ -256,11 +257,13 @@ vi.mock("../../src/stores/useSettingsStore", () => ({
     getWhisperRequestConfig: () =>
       Promise.resolve({
         apiKey: mockSettingsState.apiKey,
-        provider: "groq",
+        provider: mockSettingsState.whisperProviderId,
         modelId: mockSettingsState.selectedWhisperModelId,
       }),
     getEffectiveChatModel: () => mockSettingsState.selectedLlmModelId,
-    whisperProviderId: "groq",
+    get whisperProviderId() {
+      return mockSettingsState.whisperProviderId;
+    },
     hasWhisperConfig: true,
     getAiPrompt: () => mockSettingsState.aiPrompt,
     getAiPromptForEnhancement: () => "runtime-script-policy-prompt",
@@ -469,6 +472,7 @@ describe("useVoiceFlowStore", () => {
     mockSettingsState.enhancementThresholdCharCount = 10;
     mockSettingsState.selectedLlmModelId = "qwen/qwen3.6-27b";
     mockSettingsState.selectedWhisperModelId = "whisper-large-v3";
+    mockSettingsState.whisperProviderId = "groq";
     mockSettingsState.isMuteOnRecordingEnabled = false;
     mockSettingsState.isSoundEffectsEnabled = true;
     mockSettingsState.isSmartDictionaryEnabled = false;
@@ -2670,6 +2674,9 @@ describe("useVoiceFlowStore", () => {
         );
       });
 
+      expect(mockVocabularyState.getTopTermListByWeight).toHaveBeenCalledWith(
+        50,
+      );
       expect(mockInvoke).toHaveBeenCalledWith("transcribe_audio", {
         apiKey: "test-api-key-123",
         vocabularyTermList: ["TypeScript", "Tauri"],
@@ -2798,6 +2805,59 @@ describe("useVoiceFlowStore", () => {
         }),
       );
     });
+
+    it.each([
+      { modelId: "mai-transcribe-2.5", maxVocabularyTerms: 10_000 },
+      { modelId: "mai-transcribe-2", maxVocabularyTerms: 200 },
+    ])(
+      "[P0] MAI $modelId 應以模型上限查詞並將整理詞彙截斷為 50",
+      async ({ modelId, maxVocabularyTerms }) => {
+        const longText = "這是一段足以觸發 AI 整理的完整轉錄文字";
+        const terms = Array.from(
+          { length: maxVocabularyTerms },
+          (_, index) => `term-${index}`,
+        );
+        mockSettingsState.whisperProviderId = "mai";
+        mockSettingsState.selectedWhisperModelId = modelId;
+        mockVocabularyState.getTopTermListByWeight.mockResolvedValue(terms);
+        mockInvoke.mockImplementation(
+          createMockInvokeHandler({
+            transcribeResult: {
+              rawText: longText,
+              transcriptionDurationMs: 400,
+              noSpeechProbability: 0.01,
+            },
+          }),
+        );
+
+        const store = useVoiceFlowStore();
+        await store.initialize();
+        triggerHotkeyEvent("hotkey:pressed");
+        await vi.waitFor(() => expect(store.status).toBe("recording"));
+        triggerHotkeyEvent("hotkey:released");
+        await vi.waitFor(() => expect(mockEnhanceText).toHaveBeenCalled());
+
+        expect(
+          mockVocabularyState.getTopTermListByWeight,
+        ).toHaveBeenCalledWith(maxVocabularyTerms);
+        expect(terms.length).toBeGreaterThan(50);
+        expect(mockInvoke).toHaveBeenCalledWith(
+          "transcribe_audio",
+          expect.objectContaining({
+            vocabularyTermList: terms,
+            modelId,
+            provider: "mai",
+          }),
+        );
+        expect(mockEnhanceText).toHaveBeenCalledWith(
+          longText,
+          "test-api-key-123",
+          expect.objectContaining({
+            vocabularyTermList: terms.slice(0, 50),
+          }),
+        );
+      },
+    );
   });
 
   // ==========================================================================
@@ -3448,6 +3508,7 @@ describe("useVoiceFlowStore", () => {
 
       await setupFailedTranscription(store);
       expect(store.canRetry).toBe(true);
+      mockVocabularyState.getTopTermListByWeight.mockClear();
       mockReplacementState.rules = [
         {
           id: "after-retry-skip",
@@ -3479,6 +3540,9 @@ describe("useVoiceFlowStore", () => {
           apiKey: "test-api-key-123",
         }),
       );
+      expect(mockVocabularyState.getTopTermListByWeight).toHaveBeenCalledWith(
+        50,
+      );
 
       await vi.waitFor(() => {
         expect(mockInvoke).toHaveBeenCalledWith("paste_text", {
@@ -3500,6 +3564,60 @@ describe("useVoiceFlowStore", () => {
       expect(updateParams.processedText).toBeNull();
       expect(updateParams.charCount).toBe("重送成功的最終文字".length);
     });
+
+    it.each([
+      { modelId: "mai-transcribe-2.5", maxVocabularyTerms: 10_000 },
+      { modelId: "mai-transcribe-2", maxVocabularyTerms: 200 },
+    ])(
+      "[P0] MAI $modelId 重送應以模型上限查詞並將整理詞彙截斷為 50",
+      async ({ modelId, maxVocabularyTerms }) => {
+        const store = useVoiceFlowStore();
+        await store.initialize();
+        await setupFailedTranscription(store);
+
+        const terms = Array.from(
+          { length: maxVocabularyTerms },
+          (_, index) => `retry-term-${index}`,
+        );
+        mockSettingsState.whisperProviderId = "mai";
+        mockSettingsState.selectedWhisperModelId = modelId;
+        mockVocabularyState.getTopTermListByWeight
+          .mockClear()
+          .mockResolvedValue(terms);
+        mockInvoke.mockClear().mockImplementation(
+          createMockInvokeHandler({
+            retranscribeResult: {
+              rawText: "這是一段足以在重送後觸發 AI 整理的完整文字",
+              transcriptionDurationMs: 350,
+              noSpeechProbability: 0.02,
+            },
+          }),
+        );
+
+        await store.handleRetryTranscription();
+        await vi.waitFor(() => expect(mockEnhanceText).toHaveBeenCalled());
+
+        expect(
+          mockVocabularyState.getTopTermListByWeight,
+        ).toHaveBeenCalledWith(maxVocabularyTerms);
+        expect(terms.length).toBeGreaterThan(50);
+        expect(mockInvoke).toHaveBeenCalledWith(
+          "retranscribe_from_file",
+          expect.objectContaining({
+            vocabularyTermList: terms,
+            modelId,
+            provider: "mai",
+          }),
+        );
+        expect(mockEnhanceText).toHaveBeenCalledWith(
+          "這是一段足以在重送後觸發 AI 整理的完整文字",
+          "test-api-key-123",
+          expect.objectContaining({
+            vocabularyTermList: terms.slice(0, 50),
+          }),
+        );
+      },
+    );
 
     it("[P1] 重送時原文達整理門檻應走 enhanceWithAnomalyGuard、貼整理後文字、wasEnhanced=true（a5 piece B）", async () => {
       const store = useVoiceFlowStore();

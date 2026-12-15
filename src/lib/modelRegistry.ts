@@ -419,40 +419,41 @@ export const DEFAULT_TRANSCRIPTION_PROVIDER_ID: TranscriptionProviderId = "groq"
  * ID 一律小寫 kebab：用量統計以 SQL `model LIKE 'mai-%'` 分桶（useHistoryStore），
  * 送給服務端的大小寫由 Rust `MaiModel::wire_name()` 決定，不在此處表示。
  */
-export type MaiTranscriptionModelId = "mai-transcribe-1.5" | "mai-transcribe-2";
+export type MaiTranscriptionModelId = "mai-transcribe-2.5" | "mai-transcribe-2";
 
 export interface MaiTranscriptionModelConfig {
   id: MaiTranscriptionModelId;
   displayName: string;
   descriptionKey: string;
+  costPerHour: number;
+  maxVocabularyTerms: number;
   isDefault: boolean;
 }
 
 export const MAI_TRANSCRIPTION_MODEL_LIST: MaiTranscriptionModelConfig[] = [
   {
-    id: "mai-transcribe-2",
-    displayName: "MAI-Transcribe 2",
-    descriptionKey: "settings.azure.maiModelDescription.v2",
+    id: "mai-transcribe-2.5",
+    displayName: "MAI-Transcribe 2.5",
+    descriptionKey: "settings.azure.maiModelDescription.v25",
+    costPerHour: 0.1,
+    maxVocabularyTerms: 10_000,
     isDefault: true,
   },
   {
-    id: "mai-transcribe-1.5",
-    displayName: "MAI-Transcribe 1.5",
-    descriptionKey: "settings.azure.maiModelDescription.v15",
+    id: "mai-transcribe-2",
+    displayName: "MAI-Transcribe 2",
+    descriptionKey: "settings.azure.maiModelDescription.v2",
+    costPerHour: 0.1,
+    maxVocabularyTerms: 200,
     isDefault: false,
   },
 ];
 
-/** 新安裝的預設模型。既有 MAI 使用者維持 1.5，見 useSettingsStore 的遷移規則。 */
+/** MAI 轉錄預設模型。 */
 export const DEFAULT_MAI_TRANSCRIPTION_MODEL_ID: MaiTranscriptionModelId =
-  "mai-transcribe-2";
+  "mai-transcribe-2.5";
 
-/**
- * 本功能推出前唯一送出過的模型。升級既有 MAI 使用者與還原舊備份時用它，
- * 確保轉錄風格與升級前一致。
- */
-export const LEGACY_MAI_TRANSCRIPTION_MODEL_ID: MaiTranscriptionModelId =
-  "mai-transcribe-1.5";
+export const RETIRED_MAI_TRANSCRIPTION_MODEL_ID = "mai-transcribe-1.5" as const;
 
 export function isMaiTranscriptionModelId(
   value: unknown,
@@ -461,6 +462,12 @@ export function isMaiTranscriptionModelId(
     typeof value === "string" &&
     MAI_TRANSCRIPTION_MODEL_LIST.some((model) => model.id === value)
   );
+}
+
+export function findMaiTranscriptionModelConfig(
+  modelId: string,
+): MaiTranscriptionModelConfig | undefined {
+  return MAI_TRANSCRIPTION_MODEL_LIST.find((model) => model.id === modelId);
 }
 
 /**
@@ -472,13 +479,9 @@ export function isMaiTranscriptionModelId(
  */
 export function resolveInitialMaiTranscriptionModelId(
   savedModelId: unknown,
-  savedWhisperProviderId: string | null | undefined,
 ): MaiTranscriptionModelId {
-  if (isMaiTranscriptionModelId(savedModelId)) return savedModelId;
-  // 尚未做過選擇：已在使用 MAI 的人維持既有行為，其餘（全新安裝 / 從未用過
-  // MAI 的既有使用者）拿到較新的 v2。
-  return savedWhisperProviderId === "mai"
-    ? LEGACY_MAI_TRANSCRIPTION_MODEL_ID
+  return isMaiTranscriptionModelId(savedModelId)
+    ? savedModelId
     : DEFAULT_MAI_TRANSCRIPTION_MODEL_ID;
 }
 
